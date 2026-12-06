@@ -60,6 +60,7 @@ add_library(rtos_sim_core STATIC
     src/core/timing_model.cpp
     src/core/event_queue.cpp
     src/core/host_waiter.cpp
+    src/core/serial_console.cpp
     src/core/tracer.cpp
     src/core/plugin_manager.cpp
 )
@@ -89,8 +90,15 @@ if(ARCH_AARCH64)
         src/arch/aarch64/mmu.cpp
         src/arch/aarch64/exception.cpp
         src/arch/aarch64/timing.cpp
+        # virt board system model (GzIS qemu_arm images)
+        src/arch/aarch64/a64_decode.cpp
+        src/arch/aarch64/a64_fp.cpp
+        src/arch/aarch64/a64_system.cpp
+        src/arch/aarch64/a64_devices.cpp
+        src/arch/aarch64/a64_machine.cpp
+        src/arch/aarch64/a64_runner.cpp
     )
-    target_link_libraries(rtos_sim_arch_aarch64 PUBLIC rtos_sim_core)
+    target_link_libraries(rtos_sim_arch_aarch64 PUBLIC rtos_sim_core rtos_sim_net)
 endif()
 
 if(ARCH_PPC32)
