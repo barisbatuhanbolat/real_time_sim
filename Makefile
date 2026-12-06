@@ -14,6 +14,10 @@ BUILD_DIR := build/$(BUILD)
 
 CXXFLAGS := -std=c++20 -Wall -Wextra -Wpedantic -Werror -Wno-unused-parameter -Iinclude -MMD -MP
 LDFLAGS  :=
+LDLIBS   :=
+ifneq (,$(findstring CYGWIN,$(shell uname -s)))
+  LDLIBS += -liphlpapi   # IcmpSendEcho: ping from the user-mode network
+endif
 
 ifeq ($(BUILD),release)
   # NDEBUG matches CMake's Release; -flto=auto parallelises LTO across cores
@@ -32,6 +36,7 @@ LIB_SRCS := \
   $(wildcard src/arch/ppc32/*.cpp) \
   $(wildcard src/arch/ppc64/*.cpp) \
   $(wildcard src/arch/x86_64/*.cpp) \
+  $(wildcard src/net/*.cpp) \
   $(wildcard src/rtos/*.cpp) \
   $(wildcard src/bsps/generic/*.cpp) \
   $(wildcard src/bsps/qemu/*.cpp) \
@@ -54,10 +59,10 @@ all: $(SIM_BIN) $(TEST_BIN)
 # Objects are linked directly (no static archives), so LTO needs no gcc-ar and
 # there are no archive ordering problems between the mutually dependent libraries.
 $(SIM_BIN): $(LIB_OBJS) $(MAIN_OBJS)
-	$(CXX) $(LDFLAGS) -o $@ $^
+	$(CXX) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 $(TEST_BIN): $(LIB_OBJS) $(TEST_OBJS)
-	$(CXX) $(LDFLAGS) -o $@ $^
+	$(CXX) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 $(BUILD_DIR)/obj/%.o: %.cpp
 	@mkdir -p $(dir $@)

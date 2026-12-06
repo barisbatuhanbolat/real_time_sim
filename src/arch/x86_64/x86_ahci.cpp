@@ -285,7 +285,7 @@ void AhciHba::update_irq(bool new_event) {
     const bool active = (ghc_ & GHC_IE) && agg;
     const bool msi = pci_ && (pci_->cfg[0x82] & 1);
     if (msi) {
-        if (irq_line_) { irq_line_ = false; m_.set_irq(16, false); }
+        if (irq_line_) { irq_line_ = false; m_.set_pci_intx(16, 0, false); }
         if (active && new_event) {
             uint64_t addr = 0;
             uint16_t data = 0;
@@ -298,7 +298,7 @@ void AhciHba::update_irq(bool new_event) {
     const bool line = active && !(pci_ && (pci_->cfg[0x05] & 0x04));   // INTx disable
     if (line != irq_line_) {
         irq_line_ = line;
-        m_.set_irq(16, line);   // INTA of 00:1f.2 -> PIRQA -> GSI 16
+        m_.set_pci_intx(16, 0, line);   // INTA of 00:1f.2 -> PIRQA -> GSI 16 (shared)
     }
 }
 

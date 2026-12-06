@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <thread>
 
@@ -195,6 +196,8 @@ public:
     // Hold all input until the guest has printed this text (e.g. the shell prompt)
     void hold_input_until(const std::string& text);
     uint64_t bytes_out() const { return bytes_out_; }
+    uint64_t bytes_in() const { return bytes_in_; }
+    uint64_t bytes_discarded() const { return bytes_discarded_; }
     void flush();
 
 private:
@@ -206,7 +209,7 @@ private:
     bool irq_line_ = false;
     std::deque<uint8_t> rx_;
     std::FILE* log_ = nullptr;
-    uint64_t bytes_out_ = 0;
+    uint64_t bytes_out_ = 0, bytes_in_ = 0, bytes_discarded_ = 0;
     uint64_t poll_deadline_ = UINT64_MAX;
     std::string out_buf_;
     std::string wait_for_;                  // input gate (empty = open)
@@ -232,6 +235,7 @@ public:
     const char* name() const override { return "pci"; }
     uint64_t read(Cpu* cpu, uint64_t offset, int size) override;     // offset = port
     void write(Cpu* cpu, uint64_t offset, int size, uint64_t value) override;
+    bool wide_io() const override { return true; }
     uint32_t cfg_read(uint32_t bdf, uint32_t reg, int size);
     void cfg_write(uint32_t bdf, uint32_t reg, int size, uint32_t v);
 
@@ -241,7 +245,7 @@ public:
         uint8_t wmask[256] = {};
         uint32_t bar_size[6] = {};
         bool bar_io[6] = {};
-        void (*on_write)(PciHost&, Function&, uint32_t reg) = nullptr;
+        std::function<void(PciHost&, Function&, uint32_t reg)> on_write;
     };
     Function* find(uint32_t bdf);
     std::vector<Function>& functions() { return fns_; }
@@ -316,6 +320,7 @@ public:
     const char* name() const override { return "acpi-pm"; }
     uint64_t read(Cpu* cpu, uint64_t offset, int size) override;
     void write(Cpu* cpu, uint64_t offset, int size, uint64_t value) override;
+    bool wide_io() const override { return true; }
 
 private:
     Machine& m_;

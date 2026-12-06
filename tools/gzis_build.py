@@ -273,6 +273,9 @@ def main():
     ap.add_argument('--app', nargs='*', default=[], help='C sources of the process (default: hello world)')
     ap.add_argument('--with-group', action='append', default=[], help='also enable an optional logical group (SLG-n)')
     ap.add_argument('--without-group', action='append', default=[], help='disable a default logical group (SLG-n)')
+    ap.add_argument('--end-device', help='network device the stack uses (default: the BSP setting, e.g. /dev/e1000#0 or /dev/igb0)')
+    ap.add_argument('--kernel-obj', action='append', default=[],
+                    help='extra relocatable object linked into the image (e.g. a driver .elf from another BSP)')
     ap.add_argument('-v', '--verbose', action='store_true')
     a = ap.parse_args()
 
@@ -333,7 +336,7 @@ def main():
         open(f'{out}/AS0/{name}_AS0.c', 'w').write(HELLO.replace('@BSP@', bsp_name))
         apps.append(f'{name}_AS0.c')
 
-    end_device = str(osj.get('BUILTIN_END_DEVICE', {}).get('BUILTIN_END_DEVICE_NAME', {}).get('default', '/dev/e1000#0'))
+    end_device = a.end_device or str(osj.get('BUILTIN_END_DEVICE', {}).get('BUILTIN_END_DEVICE_NAME', {}).get('default', '/dev/e1000#0'))
     open(f'{out}/Configuration/osconfig.c', 'w').write(
         generate_osconfig(osj, [h for h in ('serialDev.h', 'boardConfigDevMode.h')
                                 if glob.glob(f'{bsp}/bin/*/inc/kernel/*/{h}')], network, end_device))
@@ -353,7 +356,8 @@ def main():
            f'{out}/Image', v)
     shutil.copy(f'{gzis_ld}/ram_MP.ld', f'{out}/Image/{bsp_name}_ram.ld')
     tc.run([tc.gcc, '-nostartfiles', '-nodefaultlibs'] + lib_dirs + ['-T', f'{bsp_name}_ram.ld', '-Wl,-Map=output.map',
-           '-o', f'{name}_Image.elf'] + kernel_elfs + ['bspUserFile.o'] + kernel_objs +
+           '-o', f'{name}_Image.elf'] + kernel_elfs + [os.path.abspath(o).replace(os.sep, '/') for o in a.kernel_obj] +
+           ['bspUserFile.o'] + kernel_objs +
            ['-Wl,--start-group'] + kernel_libs + ['-Wl,--end-group'], f'{out}/Image', v)
 
     # AS0

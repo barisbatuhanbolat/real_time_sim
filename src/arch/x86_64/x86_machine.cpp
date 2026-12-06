@@ -1,6 +1,7 @@
 // x86-64 machine: memory, device maps, decoded-block cache and the run loop.
 
 #include "x86_ahci.hpp"
+#include "x86_nic.hpp"
 #include "x86_devices.hpp"
 #include "x86_decoder.hpp"
 
@@ -39,6 +40,7 @@ Machine::Machine(const BoardConfig& cfg) : cfg_(cfg) {
     if (cfg_.num_cores > 64) cfg_.num_cores = 64;
     if (cfg_.tsc_hz == 0) cfg_.tsc_hz = 2000000000ull;
     if (cfg_.quantum == 0) cfg_.quantum = 20000;
+    if (cfg_.nic == "auto") cfg_.nic = cfg_.profile == "desktop" ? "igb" : "e1000";   // what each board carries
 
     // RAM below the 32-bit PCI hole (max 2 GiB, like QEMU q35) and above 4 GiB
     low_ram_ = std::min<uint64_t>(cfg_.ram_size, 0x80000000ull);
@@ -217,12 +219,15 @@ void Machine::map_mmio(uint64_t base, uint64_t size, Device* dev) {
     mmio_.push_back(MmioRegion{base, size, dev});
 }
 
-void Machine::remap_device_mmio(const char* name, uint64_t base, uint64_t size) {
-    Device* dev = nullptr;
-    if (std::strcmp(name, "ahci") == 0) dev = ahci_.get();
-    if (!dev) return;
+void Machine::remap_mmio(Device* dev, uint64_t base, uint64_t size) {
     mmio_.erase(std::remove_if(mmio_.begin(), mmio_.end(), [dev](const MmioRegion& r) { return r.dev == dev; }), mmio_.end());
     if (base) map_mmio(base, size, dev);
+}
+
+void Machine::remap_io(Device* dev, uint32_t base, uint32_t count) {
+    for (auto& slot : io_map_)
+        if (slot.dev == dev) slot.dev = nullptr;
+    if (base && base + count <= 65536) map_io(static_cast<uint16_t>(base), static_cast<uint16_t>(count), dev);
 }
 
 void Machine::note_unknown(const char* what, uint64_t addr, int size, bool write, uint64_t value) {
@@ -262,7 +267,7 @@ void Machine::mmio_write(Cpu* cpu, uint64_t phys, int size, uint64_t value) {
 
 uint32_t Machine::io_read(Cpu* cpu, uint16_t port, int size) {
     if (Device* d = io_map_[port].dev) {
-        if (size == 1 || d == pci_.get() || d == acpi_.get()) return static_cast<uint32_t>(d->read(cpu, port, size));
+        if (size == 1 || d->wide_io()) return static_cast<uint32_t>(d->read(cpu, port, size));
         // wide access to a byte-wide device: split
         uint32_t v = 0;
         for (int k = 0; k < size; ++k) {
@@ -278,7 +283,7 @@ uint32_t Machine::io_read(Cpu* cpu, uint16_t port, int size) {
 
 void Machine::io_write(Cpu* cpu, uint16_t port, int size, uint32_t value) {
     if (Device* d = io_map_[port].dev) {
-        if (size == 1 || d == pci_.get() || d == acpi_.get()) {
+        if (size == 1 || d->wide_io()) {
             d->write(cpu, port, size, value);
             return;
         }
@@ -301,6 +306,14 @@ void Machine::set_irq(uint32_t irq, bool level) {
     } else {
         ioapic_->set_irq(irq, level);
     }
+}
+
+void Machine::set_pci_intx(uint32_t gsi, uint32_t source, bool level) {
+    if (gsi >= 24) return;
+    const uint32_t before = intx_sources_[gsi];
+    if (level) intx_sources_[gsi] |= 1u << source;
+    else intx_sources_[gsi] &= ~(1u << source);
+    if ((before != 0) != (intx_sources_[gsi] != 0)) set_irq(gsi, intx_sources_[gsi] != 0);
 }
 
 void Machine::pulse_irq(uint32_t irq) {
@@ -641,6 +654,30 @@ bool Machine::attach_disk(int port, const std::string& path, bool read_only, std
     return ahci_->attach_disk(port, path, read_only, error);
 }
 
+bool Machine::attach_network(const std::string& spec, const std::string& mac_text, const std::string& pcap, std::string& error) {
+    PciHost::Function* fn = pci_->find(0x10);   // 00:02.0
+    if (!fn || nic_) {
+        error = "no network controller on this board (bsp_config.nic=none)";
+        return false;
+    }
+    uint8_t mac[6] = {0x52, 0x54, 0x00, 0x12, 0x34, 0x56};   // QEMU's default
+    if (!mac_text.empty() && !net::parse_mac(mac_text, mac)) {
+        error = "invalid MAC address '" + mac_text + "'";
+        return false;
+    }
+    if (mac[0] & 1) {
+        error = "MAC address " + mac_text + " is a multicast address";
+        return false;
+    }
+    auto backend = net::create_backend(spec, error);
+    if (!backend) return false;
+    backend->set_rx_notify([this] { waiter_.notify(); });   // a frame for an idle guest ends the real-time sleep
+    nic_ = std::make_unique<NicDevice>(*this, fn, cfg_.nic, 16, std::move(backend), mac);   // INTA -> GSI 16, as the BSP assumes
+    if (!pcap.empty() && !nic_->open_capture(pcap, error)) return false;
+    add_timed(nic_.get());
+    return true;
+}
+
 // ===========================================================================
 // Run loop
 
@@ -735,9 +772,23 @@ void Machine::run_cpu(Cpu& c, uint64_t until) {
     current_cpu_ = nullptr;
 }
 
+// Real time, every core idle: sleep until the wall clock reaches simulated time
+// `target`.  A host event (a frame from the network) ends the sleep early and
+// the simulation resumes at the simulated instant matching the wall clock, so
+// the guest sees the frame when it arrived instead of at its next timer event.
+uint64_t Machine::idle_until(uint64_t target) {
+    using namespace std::chrono;
+    const auto deadline = rt_base_ + nanoseconds(cycles_to_ns(target - sim_start_cycles_));
+    if (deadline <= steady_clock::now()) return target;   // running late: catch up without sleeping
+    if (!waiter_.wait_until(deadline)) return target;
+    const auto wall_ns = static_cast<uint64_t>(duration_cast<nanoseconds>(steady_clock::now() - rt_base_).count());
+    return std::clamp(sim_start_cycles_ + ns_to_cycles(wall_ns), now_, target);
+}
+
 RunResult Machine::run(uint64_t max_cycles, uint64_t max_instructions, uint64_t max_wall_ms) {
     RunResult res;
     wall_start_ = std::chrono::steady_clock::now();
+    rt_base_ = wall_start_;
     sim_start_cycles_ = now_;
     const uint64_t start_instr = total_instructions();
     const uint64_t cycle_limit = max_cycles ? now_ + max_cycles : UINT64_MAX;
@@ -761,7 +812,13 @@ RunResult Machine::run(uint64_t max_cycles, uint64_t max_instructions, uint64_t 
         }
 
         uint64_t target = now_ + cfg_.quantum;
-        const uint64_t ev = next_device_event();
+        uint64_t ev = next_device_event();
+        if (ev <= now_) {
+            // already due (the idle jump landed on it, or a frame came in from the network):
+            // handle it before the cores run, so an interrupt it raises is seen right away
+            process_devices(now_);
+            ev = next_device_event();
+        }
         if (ev > now_ && ev < target) target = ev;
         if (target > cycle_limit) target = cycle_limit;
         reschedule_ = false;
@@ -800,7 +857,8 @@ RunResult Machine::run(uint64_t max_cycles, uint64_t max_instructions, uint64_t 
                     break;
                 }
             } else if (next > now_) {
-                const uint64_t jump_to = std::min(next, cycle_limit);
+                uint64_t jump_to = std::min(next, cycle_limit);
+                if (cfg_.real_time) jump_to = idle_until(jump_to);
                 stat_idle_cycles += jump_to - now_;
                 ++stat_idle_jumps;
                 now_ = jump_to;
@@ -809,10 +867,21 @@ RunResult Machine::run(uint64_t max_cycles, uint64_t max_instructions, uint64_t 
         }
 
         if (cfg_.real_time) {
+            // Stay within a millisecond ahead of the wall clock.  When the guest needs more
+            // than the host can simulate in real time, let simulated time slip rather than
+            // race through the backlog once the guest idles: that would run guest timers
+            // (TCP retransmission, protocol timeouts) too fast for peers on the network.
+            constexpr uint64_t MAX_LEAD_NS = 1000000, MAX_LAG_NS = 20000000;
             const uint64_t sim_ns = cycles_to_ns(now_ - sim_start_cycles_);
             const auto wall_ns = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - wall_start_).count());
-            if (sim_ns > wall_ns + 1000000) std::this_thread::sleep_for(std::chrono::nanoseconds(sim_ns - wall_ns));
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - rt_base_).count());
+            if (sim_ns > wall_ns + MAX_LEAD_NS) {
+                waiter_.wait_until(rt_base_ + std::chrono::nanoseconds(sim_ns));
+            } else if (wall_ns > sim_ns + MAX_LAG_NS) {
+                const uint64_t slip = wall_ns - sim_ns - MAX_LAG_NS;
+                rt_base_ += std::chrono::nanoseconds(slip);
+                stat_slip_ns += slip;
+            }
         }
     }
 
@@ -1059,6 +1128,9 @@ void Machine::print_statistics(std::FILE* out) const {
     for (const auto& c : cpus_) std::fprintf(out, "    cpu%d              : %" PRIu64 "\n", c->id, c->icount);
     std::fprintf(out, "  idle time skipped   : %.6f s (%" PRIu64 " jumps)\n", static_cast<double>(cycles_to_ns(stat_idle_cycles)) / 1e9,
                  stat_idle_jumps);
+    if (cfg_.real_time)
+        std::fprintf(out, "  behind real time    : %.6f s (simulation slower than the real machine)\n",
+                     static_cast<double>(stat_slip_ns) / 1e9);
     std::fprintf(out, "  blocks decoded      : %" PRIu64 " (%" PRIu64 " code-page invalidations, %" PRIu64 " cache flushes)\n",
                  stat_blocks_decoded, stat_block_invalidations, stat_block_flushes);
     std::fprintf(out, "  interrupts          : %" PRIu64 "\n", stat_interrupts);
@@ -1066,6 +1138,10 @@ void Machine::print_statistics(std::FILE* out) const {
     std::fprintf(out, "  spin yields         : %" PRIu64 " (%" PRIu64 " idle-loop waits)\n", stat_yields, stat_idle_loops);
     std::fprintf(out, "  TLB flushes         : %" PRIu64 "\n", stat_tlb_flushes);
     if (com1_) std::fprintf(out, "  serial bytes out    : %" PRIu64 "\n", com1_->bytes_out());
+    if (com1_)
+        std::fprintf(out, "  serial bytes in     : %" PRIu64 " (%" PRIu64 " discarded by FIFO resets)\n", com1_->bytes_in(),
+                     com1_->bytes_discarded());
+    if (nic_) nic_->print_statistics(out);
 }
 
 std::string hex_bytes(const uint8_t* bytes, size_t n) {

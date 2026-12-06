@@ -18,6 +18,7 @@
 //   mode the simulation never runs ahead of the host wall clock.
 
 #include "arch/x86_64/x86_cpu.hpp"
+#include "core/host_waiter.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -42,6 +43,7 @@ class RegisterFile;
 class AhciHba;
 class MiscPorts;
 class PciEcam;
+class NicDevice;
 
 struct BoardConfig {
     std::string profile = "qemu";       // "qemu" or "desktop"
@@ -58,6 +60,8 @@ struct BoardConfig {
     std::string serial_input;            // bytes queued for COM1 input at start
     std::string serial_wait_for;         // hold COM1 input until the guest prints this
     bool cdrom = true;                   // empty ATAPI drive on AHCI port 2 (QEMU q35 default)
+    std::string nic = "auto";            // network controller at 00:02.0: "e1000" (82540EM), "igb" (82576),
+                                         // "none", or "auto" (igb on the desktop profile, else e1000)
     int verbose = 0;
     bool trace_unknown_io = false;       // report first access to unmapped ports / MMIO (also verbose >= 1)
 };
@@ -78,6 +82,8 @@ public:
     virtual const char* name() const = 0;
     virtual uint64_t read(Cpu* cpu, uint64_t offset, int size) = 0;
     virtual void write(Cpu* cpu, uint64_t offset, int size, uint64_t value) = 0;
+    // port devices that decode 16/32-bit accesses themselves (others get them byte by byte)
+    virtual bool wide_io() const { return false; }
 };
 
 // Something that needs to run at a point in simulated time
@@ -122,6 +128,8 @@ public:
     void queue_serial_input(const std::string& s);
     // SATA disk image on an AHCI port (port 0 is the boot disk on QEMU)
     bool attach_disk(int port, const std::string& path, bool read_only, std::string& error);
+    // Network: backend spec (net_backend.hpp), MAC address, optional pcap capture file
+    bool attach_network(const std::string& spec, const std::string& mac, const std::string& pcap, std::string& error);
 
     // ---- time ----
     uint64_t tsc_hz() const { return cfg_.tsc_hz; }
@@ -160,13 +168,17 @@ public:
     void io_write(Cpu* cpu, uint16_t port, int size, uint32_t value);
     void map_io(uint16_t base, uint16_t count, Device* dev);
     void map_mmio(uint64_t base, uint64_t size, Device* dev);
-    // Move (or with base 0 unmap) the MMIO window of a named device (PCI BARs)
-    void remap_device_mmio(const char* name, uint64_t base, uint64_t size);
+    // Move (or with base 0 unmap) the MMIO / port window of a device (PCI BARs)
+    void remap_mmio(Device* dev, uint64_t base, uint64_t size);
+    void remap_io(Device* dev, uint32_t base, uint32_t count);
+    AhciHba* ahci() { return ahci_.get(); }
 
     // ---- interrupts ----
     // ISA IRQ 0..15 (PIC + IOAPIC, IRQ0 -> GSI2) or GSI >= 16 (IOAPIC only)
     void set_irq(uint32_t irq, bool level);
     void pulse_irq(uint32_t irq);
+    // Level-triggered PCI INTx line shared by several functions (wired OR); source = bit index
+    void set_pci_intx(uint32_t gsi, uint32_t source, bool level);
     // Message signalled interrupt (PCI MSI capability write)
     void send_msi(uint64_t addr, uint32_t data);
     // Deliver an interrupt message (from IOAPIC / IPI / MSI)
@@ -194,6 +206,7 @@ public:
     uint64_t stat_blocks_decoded = 0, stat_block_invalidations = 0, stat_interrupts = 0,
              stat_exceptions = 0, stat_yields = 0, stat_idle_jumps = 0, stat_tlb_flushes = 0,
              stat_block_flushes = 0, stat_idle_cycles = 0, stat_idle_loops = 0;
+    uint64_t stat_slip_ns = 0;   // real time: how far simulated time fell behind the wall clock for good
 
 private:
     BoardConfig cfg_;
@@ -251,13 +264,17 @@ private:
     std::unique_ptr<AcpiPm> acpi_;
     std::unique_ptr<RegisterFile> rcba_;
     std::unique_ptr<AhciHba> ahci_;
+    core::HostWaiter waiter_;   // real-time pacing; network backends wake it (declared before nic_: outlives it)
+    std::unique_ptr<NicDevice> nic_;
     std::unique_ptr<MiscPorts> misc_;
+    uint32_t intx_sources_[24] = {};
     std::vector<uint64_t> unknown_seen_;
 
     // run loop
     uint64_t next_device_event() const;
     void process_devices(uint64_t now);
     void run_cpu(Cpu& c, uint64_t until);
+    uint64_t idle_until(uint64_t target);
     void check_interrupts(Cpu& c);
     void handle_fault(Cpu& c, const CpuFault& f);
     void start_ap(Cpu& c, uint8_t vector);
@@ -266,6 +283,7 @@ private:
     void build_identity_map(uint64_t pml4);
     void reset_machine();
     std::chrono::steady_clock::time_point wall_start_;
+    std::chrono::steady_clock::time_point rt_base_;   // wall instant matching sim_start_cycles_ (moves on when the simulation slips)
     uint64_t sim_start_cycles_ = 0;
 };
 

@@ -1,6 +1,9 @@
 // PC platform devices.
 
 #include "x86_devices.hpp"
+#include "x86_ahci.hpp"
+
+#include "net/nic.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -899,6 +902,7 @@ uint64_t Uart16550::read(Cpu*, uint64_t port, int) {
         if (!rx_.empty()) {
             v = rx_.front();
             rx_.pop_front();
+            ++bytes_in_;
         }
         if (rx_.empty()) {
             lsr_ &= ~0x01;
@@ -962,7 +966,11 @@ void Uart16550::write(Cpu*, uint64_t port, int, uint64_t value) {
         break;
     case 2:
         fcr_ = v;
-        if (v & 0x02) { rx_.clear(); lsr_ &= ~0x01; }
+        if (v & 0x02) {
+            bytes_discarded_ += rx_.size();
+            rx_.clear();
+            lsr_ &= ~0x01;
+        }
         update_irq();
         break;
     case 3: lcr_ = v; break;
@@ -979,6 +987,7 @@ void Uart16550::write(Cpu*, uint64_t port, int, uint64_t value) {
 // desktop profile, a Haswell client platform (4th gen Core host bridge + Lynx
 // Point Q87 PCH), the parts the desktopIntel BSP's southbridge driver knows.
 PciHost::PciHost(Machine& m, bool desktop) : m_(m) {
+    fns_.reserve(32);   // devices keep pointers to their functions
     const uint32_t low = static_cast<uint32_t>(std::min<uint64_t>(m.config().ram_size, 0x80000000ull));
     // 00:00.0 host bridge
     if (desktop) {
@@ -1006,6 +1015,15 @@ PciHost::PciHost(Machine& m, bool desktop) : m_(m) {
         Function& f = add(0, 1, 0, 0x1234, 0x1111, 0x03000002);
         set_bar(f, 0, 16u << 20, false, true);
         set_bar(f, 2, 0x1000, false, false);
+    }
+    // 00:02.0 Ethernet controller (the NIC model attaches its BAR hook)
+    if (net::NicPciInfo nic; net::nic_pci_info(m.config().nic, nic)) {
+        Function& f = add(0, 2, 0, nic.vendor, nic.device, nic.class_rev);
+        std::memcpy(&f.cfg[0x2C], &nic.subsys_vendor, 2);
+        std::memcpy(&f.cfg[0x2E], &nic.subsys_device, 2);
+        set_bar(f, nic.mmio_bar, nic.mmio_size, false, false);
+        if (nic.io_bar >= 0) set_bar(f, nic.io_bar, nic.io_size, true, false);
+        f.cfg[0x3D] = 1;   // INTA
     }
     // 00:1f.0 LPC bridge (ICH9 / Lynx Point Q87, C2 stepping)
     {
@@ -1044,7 +1062,7 @@ PciHost::PciHost(Machine& m, bool desktop) : m_(m) {
             if (reg == 0x04 || (reg >= 0x24 && reg < 0x28)) {
                 uint32_t bar = rd32(&fn.cfg[0x24]) & ~0xFFFu;
                 const bool mem_en = fn.cfg[0x04] & 2;
-                h.machine().remap_device_mmio("ahci", (mem_en && bar) ? bar : 0, 0x1000);
+                h.machine().remap_mmio(h.machine().ahci(), (mem_en && bar) ? bar : 0, 0x1000);
             }
         };
     }

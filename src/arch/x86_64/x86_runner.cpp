@@ -85,6 +85,16 @@ int run_system(const sim::Config& config) {
     bc.verbose = config.verbose;
     bool disk_readonly = false;
     int disk_port = 0;
+    std::string net_spec = "user", mac, net_pcap;
+    if (const auto* v = find(config, "nic")) bc.nic = lower(*v);
+    if (const auto* v = find(config, "net")) net_spec = *v;
+    if (const auto* v = find(config, "mac")) mac = *v;
+    if (const auto* v = find(config, "net_pcap")) net_pcap = *v;
+    if (net_spec == "none") bc.nic = "none";   // like QEMU -net none: no controller at all
+    if (bc.nic != "auto" && bc.nic != "e1000" && bc.nic != "igb" && bc.nic != "none") {
+        std::fprintf(stderr, "x86: unknown network controller '%s' (use auto, e1000, igb or none)\n", bc.nic.c_str());
+        return 1;
+    }
     try {
         if (const auto* v = find(config, "cdrom")) bc.cdrom = to_bool(*v);
         if (const auto* v = find(config, "disk_readonly")) disk_readonly = to_bool(*v);
@@ -117,6 +127,12 @@ int run_system(const sim::Config& config) {
     if (const auto* v = find(config, "disk"); v && !v->empty()) {
         if (!machine.attach_disk(disk_port, *v, disk_readonly, error)) {
             std::fprintf(stderr, "x86: %s\n", error.c_str());
+            return 1;
+        }
+    }
+    if (bc.nic != "none") {
+        if (!machine.attach_network(net_spec, mac, net_pcap, error)) {
+            std::fprintf(stderr, "x86: network: %s\n", error.c_str());
             return 1;
         }
     }

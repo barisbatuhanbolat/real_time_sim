@@ -59,9 +59,25 @@ add_library(rtos_sim_core STATIC
     src/core/instruction_decoder.cpp
     src/core/timing_model.cpp
     src/core/event_queue.cpp
+    src/core/host_waiter.cpp
     src/core/tracer.cpp
     src/core/plugin_manager.cpp
 )
+
+# Emulated Ethernet: NIC models and host network backends (shared by the boards)
+add_library(rtos_sim_net STATIC
+    src/net/net_backend.cpp
+    src/net/net_user.cpp
+    src/net/net_tap.cpp
+    src/net/nic.cpp
+    src/net/e1000.cpp
+    src/net/igb.cpp
+)
+find_package(Threads REQUIRED)
+target_link_libraries(rtos_sim_net PUBLIC Threads::Threads)
+if(CYGWIN OR WIN32)
+    target_link_libraries(rtos_sim_net PUBLIC iphlpapi)
+endif()
 
 # Architecture backends
 if(ARCH_AARCH64)
@@ -121,9 +137,10 @@ if(ARCH_X86_64)
         src/arch/x86_64/x86_exec_x87.cpp
         src/arch/x86_64/x86_machine.cpp
         src/arch/x86_64/x86_mmu.cpp
+        src/arch/x86_64/x86_nic.cpp
         src/arch/x86_64/x86_runner.cpp
     )
-    target_link_libraries(rtos_sim_arch_x86_64 PUBLIC rtos_sim_core)
+    target_link_libraries(rtos_sim_arch_x86_64 PUBLIC rtos_sim_core rtos_sim_net)
 endif()
 
 # RTOS kernel
