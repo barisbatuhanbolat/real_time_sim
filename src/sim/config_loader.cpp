@@ -441,7 +441,9 @@ arch::ArchId ConfigLoader::arch_for_bsp(const std::string& bsp_name) {
     if (b == "qemu-virt" || b == "virt" || b == "qemu-raspi3" || b == "generic-aarch64") return arch::ArchId::AARCH64;
     if (b == "qemu-ppc" || b == "generic-ppc32") return arch::ArchId::PPC32;
     if (b == "qemu-ppc64" || b == "generic-ppc64") return arch::ArchId::PPC64;
-    if (b == "qemu-x86" || b == "qemu-x86_64" || b == "generic-x86_64") return arch::ArchId::X86_64;
+    if (b == "qemu-x86" || b == "qemu-x86_64" || b == "qemu_x86" || b == "generic-x86_64" ||
+        b == "desktop-intel" || b == "intel-desktop" || b == "desktopintel")
+        return arch::ArchId::X86_64;
     return arch::ArchId::INVALID; // "generic" and custom BSPs work with any architecture
 }
 
@@ -644,9 +646,17 @@ void ConfigLoader::apply_bsp_defaults(Config& config) {
         config.cpu_model = "cortex-a53";
     } else if (b == "qemu-ppc" || b == "generic-ppc32" ||
                b == "qemu-ppc64" || b == "generic-ppc64" ||
-               b == "qemu-x86" || b == "qemu-x86_64" || b == "generic-x86_64" || b == "generic") {
+               b == "generic") {
         // RAM from 0; image at 1MB, device tree / boot info at 64KB
         set_layout(config, 0x0, 0x100000, 0x10000, 0x2000000);
+    } else if (arch_for_bsp(b) == arch::ArchId::X86_64) {
+        // PC platform (GzIS qemu_x86 / desktopintel): the kernels are built for
+        // four cores; the image places itself, so only RAM size matters.
+        set_layout(config, 0x0, 0x100000, 0x10000, 0x2000000);
+        config.num_cores = 4;
+        config.memory_size = 2048ull << 20;
+        config.cpu_freq_hz = 2000000000ull;
+        config.real_time = true;
     }
 }
 

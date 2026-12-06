@@ -3,6 +3,7 @@
 #include "sim/bsp_loader.hpp"
 #include "core/simulator.hpp"
 #include "bsps/bsp_base.hpp"
+#include "arch/x86_64/x86_runner.hpp"
 
 #include <atomic>
 #include <csignal>
@@ -52,6 +53,9 @@ int run(int argc, char* argv[]) {
     cli.apply_overrides(config);
     if (cli.get_exit_code() != 0) return cli.get_exit_code();
     if (!config.validate()) return 1;
+
+    // x86-64 boards run on the PC platform model (GzIS qemu_x86 / desktopintel images)
+    if (config.arch == arch::ArchId::X86_64) return x86::run_system(config);
 
     fill_board_config(config);
     auto bsp = sim::BSPLoader::load_bsp(config.bsp_name, config.bsp_config);

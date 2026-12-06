@@ -112,6 +112,16 @@ if(ARCH_X86_64)
         src/arch/x86_64/mmu.cpp
         src/arch/x86_64/exception.cpp
         src/arch/x86_64/timing.cpp
+        src/arch/x86_64/x86_ahci.cpp
+        src/arch/x86_64/x86_decoder.cpp
+        src/arch/x86_64/x86_devices.cpp
+        src/arch/x86_64/x86_exec_int.cpp
+        src/arch/x86_64/x86_exec_sse.cpp
+        src/arch/x86_64/x86_exec_sys.cpp
+        src/arch/x86_64/x86_exec_x87.cpp
+        src/arch/x86_64/x86_machine.cpp
+        src/arch/x86_64/x86_mmu.cpp
+        src/arch/x86_64/x86_runner.cpp
     )
     target_link_libraries(rtos_sim_arch_x86_64 PUBLIC rtos_sim_core)
 endif()

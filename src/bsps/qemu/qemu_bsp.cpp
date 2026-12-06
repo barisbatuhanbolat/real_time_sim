@@ -234,6 +234,7 @@ std::vector<core::MemRegion> QEMUBSP::get_memory_map() const {
 
 std::vector<core::MemRegion> QEMUBSP::get_device_regions() const {
     std::vector<core::MemRegion> regions;
+    regions.reserve(8);
     if (qemu_machine_ == "raspi3") {
         regions.push_back(make_device(0x3F201000, 0x1000, 10, "UART0"));
         regions.push_back(make_device(0x3F00B000, 0x1000, 11, "IRQCTL"));
