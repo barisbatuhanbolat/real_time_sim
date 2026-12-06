@@ -322,6 +322,15 @@ uint8_t* host_page(Cpu& c, uint64_t la, bool write) {
     return p;
 }
 
+// A REP string instruction is interruptible between iterations: when its time
+// runs past the end of the core's slice, stop with RCX/RSI/RDI updated and RIP
+// still on the instruction, so pending device events and interrupts are taken
+// before it resumes (otherwise a 77 MB REP STOSB would hide ~5 ms of timer ticks).
+void rep_interrupt(Cpu& c) {
+    c.rip = c.ip_start;
+    c.stop_block = true;
+}
+
 void string_compare_flags(Cpu& c, int s, uint64_t a, uint64_t b) {
     switch (s) {
     case 1: alu<1, ALU_CMP>(c, a, b); break;
@@ -393,11 +402,24 @@ void string_op(Cpu& c, const Insn& i) {
             count -= n;
             c.r[RCX] = count;
             c.cycles += n >> 3;
+            if (count && X86_UNLIKELY(c.cycles >= c.slice_end)) {
+                rep_interrupt(c);
+                return;
+            }
         }
         return;
     }
 
+    uint32_t chunk = 0;
     while (count > 0) {
+        if (rep && X86_UNLIKELY(++chunk == 4096)) {   // keep long REPs interruptible
+            chunk = 0;
+            c.cycles += 4096 / 4;
+            if (c.cycles >= c.slice_end) {
+                rep_interrupt(c);
+                return;
+            }
+        }
         switch (opc) {
         case 0xA4: case 0xA5: {   // MOVS
             const uint64_t v = mem_rd(c, (get_reg(RSI) + src_base), s);

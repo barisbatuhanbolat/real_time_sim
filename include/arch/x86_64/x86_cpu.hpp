@@ -224,9 +224,11 @@ struct alignas(64) Cpu {
     uint64_t efer = 0, star = 0, lstar = 0, cstar = 0, sfmask = 0, kernel_gs_base = 0;
     uint64_t tsc_aux = 0, apic_base = 0xFEE00800, pat = 0x0007040600070406ull;
     uint64_t misc_enable = 1, tsc_offset = 0, tsc_adjust = 0, mtrr_def_type = 0;
-    uint64_t mtrr_fixed[11] = {}, mtrr_var[16] = {};
+    uint64_t mtrr_fixed[11] = {}, mtrr_var[20] = {};   // up to 10 variable ranges (Ivy Bridge)
     uint64_t sysenter_cs = 0, sysenter_esp = 0, sysenter_eip = 0, spec_ctrl = 0;
     uint64_t mcg_status = 0, feature_control = 5;
+    uint64_t pic_msg_control = 0;                      // MSR_PIC_MSG_CONTROL (desktop model)
+    uint64_t debugctl = 0, pebs_enable = 0, monitor_filter = 64;   // desktop model
 
     // SSE / AVX (16 x 256-bit) and x87
     alignas(32) uint8_t ymm[16][32] = {};

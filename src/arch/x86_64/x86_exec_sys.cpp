@@ -679,7 +679,7 @@ bool read_msr(Cpu& c, uint32_t msr, uint64_t& v) {
         if (!desktop) return false;
         v = ((c.m->tsc_hz() / 100000000ull) & 0xFF) << 8;
         return true;
-    case 0xFE: v = 0x508; return true;                           // IA32_MTRRCAP
+    case 0xFE: v = desktop ? 0x50A : 0x508; return true;         // IA32_MTRRCAP: WC, fixed, 10 (Ivy Bridge) / 8 (QEMU) ranges
     case 0x174: v = c.sysenter_cs; return true;
     case 0x175: v = c.sysenter_esp; return true;
     case 0x176: v = c.sysenter_eip; return true;
@@ -703,10 +703,18 @@ bool read_msr(Cpu& c, uint32_t msr, uint64_t& v) {
     case 0xC0000103: v = c.tsc_aux; return true;
     default: break;
     }
-    if (msr >= 0x200 && msr <= 0x20F) { v = c.mtrr_var[msr - 0x200]; return true; }
+    if (msr >= 0x200 && msr <= (desktop ? 0x213u : 0x20Fu)) { v = c.mtrr_var[msr - 0x200]; return true; }
     if (msr >= 0x268 && msr <= 0x26F) { v = c.mtrr_fixed[3 + msr - 0x268]; return true; }
     if (msr >= 0x400 && msr < 0x400 + 4 * MCE_BANKS) { v = g_mce[c.id & 63].bank[(msr - 0x400) / 4][msr & 3]; return true; }
     if (desktop) {
+        switch (msr) {
+        case 0x0: case 0x1: v = 0; return true;             // IA32_P5_MC_ADDR / IA32_P5_MC_TYPE
+        case 0x6: v = c.monitor_filter; return true;        // IA32_MONITOR_FILTER_SIZE
+        case 0x2E: v = c.pic_msg_control; return true;      // MSR_PIC_MSG_CONTROL
+        case 0x1D9: v = c.debugctl; return true;            // IA32_DEBUGCTL
+        case 0x3F1: v = c.pebs_enable; return true;         // IA32_PEBS_ENABLE
+        default: break;
+        }
         Pmu& p = g_pmu[c.id & 63];
         if (msr >= 0xC1 && msr <= 0xC4) { v = p.pmc[msr - 0xC1]; return true; }
         if (msr >= 0x186 && msr <= 0x189) { v = p.evtsel[msr - 0x186]; return true; }
@@ -771,7 +779,7 @@ bool write_msr(Cpu& c, uint32_t msr, uint64_t v) {
     case 0xC0000103: c.tsc_aux = v & 0xFFFFFFFF; return true;
     default: break;
     }
-    if (msr >= 0x200 && msr <= 0x20F) { c.mtrr_var[msr - 0x200] = v; return true; }
+    if (msr >= 0x200 && msr <= (desktop ? 0x213u : 0x20Fu)) { c.mtrr_var[msr - 0x200] = v; return true; }
     if (msr >= 0x268 && msr <= 0x26F) { c.mtrr_fixed[3 + msr - 0x268] = v; return true; }
     if (msr >= 0x400 && msr < 0x400 + 4 * MCE_BANKS) {
         // MCi_CTL accepts only 0 / all-ones; STATUS, ADDR and MISC accept anything (QEMU behaviour)
@@ -779,6 +787,20 @@ bool write_msr(Cpu& c, uint32_t msr, uint64_t v) {
         return true;
     }
     if (desktop) {
+        switch (msr) {
+        case 0x0: case 0x1: return true;
+        case 0x6: c.monitor_filter = v & 0xFFFF; return true;
+        case 0x2E:           // MSR_PIC_MSG_CONTROL: bit 10 = TPR message disable
+            if (v & ~0x400ull) return false;
+            c.pic_msg_control = v;
+            return true;
+        case 0x1D9:          // IA32_DEBUGCTL: LBR, BTF, TR, BTS, BTINT, BTS_OFF_*, FREEZE_*, RTM bits
+            if (v & ~0xFFC3ull) return false;
+            c.debugctl = v;
+            return true;
+        case 0x3F1: c.pebs_enable = v & 0xF0000000Full; return true;   // IA32_PEBS_ENABLE
+        default: break;
+        }
         Pmu& p = g_pmu[c.id & 63];
         if (msr >= 0xC1 && msr <= 0xC4) { p.pmc[msr - 0xC1] = v & ((1ull << 48) - 1); return true; }
         if (msr >= 0x186 && msr <= 0x189) { p.evtsel[msr - 0x186] = v; return true; }

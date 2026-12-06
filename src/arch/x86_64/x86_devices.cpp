@@ -975,27 +975,41 @@ void Uart16550::write(Cpu*, uint64_t port, int, uint64_t value) {
 // ===========================================================================
 // PCI host
 
+// Two chipsets: QEMU q35 (MCH + ICH9, as the qemu_x86 BSP sees it) and, for the
+// desktop profile, a Haswell client platform (4th gen Core host bridge + Lynx
+// Point Q87 PCH), the parts the desktopIntel BSP's southbridge driver knows.
 PciHost::PciHost(Machine& m, bool desktop) : m_(m) {
-    (void)desktop;
-    // 00:00.0 host bridge (Q35 MCH)
-    {
-        Function& f = add(0, 0, 0, 0x8086, 0x29C0, 0x06000000);
-        const uint32_t low = static_cast<uint32_t>(std::min<uint64_t>(m.config().ram_size, 0x80000000ull));
+    const uint32_t low = static_cast<uint32_t>(std::min<uint64_t>(m.config().ram_size, 0x80000000ull));
+    // 00:00.0 host bridge
+    if (desktop) {
+        Function& f = add(0, 0, 0, 0x8086, 0x0C00, 0x06000006);   // Haswell DRAM controller, rev 06
+        f.cfg[0x2C] = 0x86; f.cfg[0x2D] = 0x80;                     // subsystem
+        // PCIEXBAR: MMCONFIG, 256 buses, enabled
+        wr32(&f.cfg[0x60], static_cast<uint32_t>(Machine::ECAM_BASE) | 1u);
+        // memory map: TOM, TOUUD, BDSM/BGSM/TSEGMB (no stolen memory), TOLUD (locked)
+        const uint64_t high = m.config().ram_size > low ? m.config().ram_size - low : 0;
+        const uint64_t tom = m.config().ram_size, touud = high ? 0x100000000ull + high : 0x100000000ull;
+        std::memcpy(&f.cfg[0xA0], &tom, 8);
+        std::memcpy(&f.cfg[0xA8], &touud, 8);
+        for (int r : {0xB0, 0xB4, 0xB8}) wr32(&f.cfg[r], low | 1u);
+        wr32(&f.cfg[0xBC], low | 1u);
+    } else {
+        Function& f = add(0, 0, 0, 0x8086, 0x29C0, 0x06000000);   // Q35 MCH
         // TOLUD (bits 15:4 = address bits 31:20)
         const uint16_t tolud = static_cast<uint16_t>((low >> 20) << 4);
         std::memcpy(&f.cfg[0xB0], &tolud, 2);
         // PCIEXBAR: MMCONFIG at 0xB0000000, 256 buses, enabled (as OVMF sets it on q35)
         wr32(&f.cfg[0x60], static_cast<uint32_t>(Machine::ECAM_BASE) | 1u);
     }
-    // 00:01.0 standard VGA
-    {
+    // 00:01.0 standard VGA (QEMU only)
+    if (!desktop) {
         Function& f = add(0, 1, 0, 0x1234, 0x1111, 0x03000002);
         set_bar(f, 0, 16u << 20, false, true);
         set_bar(f, 2, 0x1000, false, false);
     }
-    // 00:1f.0 LPC bridge (ICH9)
+    // 00:1f.0 LPC bridge (ICH9 / Lynx Point Q87, C2 stepping)
     {
-        Function& f = add(0, 31, 0, 0x8086, 0x2918, 0x06010002);
+        Function& f = desktop ? add(0, 31, 0, 0x8086, 0x8C4E, 0x06010005) : add(0, 31, 0, 0x8086, 0x2918, 0x06010002);
         f.cfg[0x0E] = 0x80;   // multi-function
         wr32(&f.cfg[0x40], 0x00000601);   // PMBASE
         f.cfg[0x44] = 0x80;                // ACPI enable
@@ -1005,9 +1019,9 @@ PciHost::PciHost(Machine& m, bool desktop) : m_(m) {
         for (int r : {0x40, 0x41, 0x44, 0x60, 0x61, 0x62, 0x63, 0x68, 0x69, 0x6A, 0x6B, 0xF0, 0xF1, 0xF2, 0xF3, 0xA0, 0xA4, 0xD0, 0xD8, 0xDC})
             f.wmask[r] = 0xFF;
     }
-    // 00:1f.2 AHCI
+    // 00:1f.2 AHCI (ICH9 / Lynx Point 6-port desktop)
     {
-        Function& f = add(0, 31, 2, 0x8086, 0x2922, 0x01060102);
+        Function& f = desktop ? add(0, 31, 2, 0x8086, 0x8C02, 0x01060105) : add(0, 31, 2, 0x8086, 0x2922, 0x01060102);
         set_bar(f, 4, 0x20, true, false);
         set_bar(f, 5, 0x1000, false, false);
         f.cfg[0x3D] = 1;      // INTA
@@ -1034,9 +1048,9 @@ PciHost::PciHost(Machine& m, bool desktop) : m_(m) {
             }
         };
     }
-    // 00:1f.3 SMBus
+    // 00:1f.3 SMBus (ICH9 / Lynx Point)
     {
-        Function& f = add(0, 31, 3, 0x8086, 0x2930, 0x0C050002);
+        Function& f = desktop ? add(0, 31, 3, 0x8086, 0x8C22, 0x0C050005) : add(0, 31, 3, 0x8086, 0x2930, 0x0C050002);
         set_bar(f, 4, 0x40, true, false);
         f.cfg[0x3D] = 1;
     }
