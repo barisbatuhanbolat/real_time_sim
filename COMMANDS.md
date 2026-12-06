@@ -1,0 +1,1 @@
+C:\cygwin64\bin\bash -lc "cd /cygdrive/c/Users/bolat/sim_project && make -j8 && ./build/release/rtos_sim config_arm.json --kernel=build/packs/qarm/qarm.pack"
