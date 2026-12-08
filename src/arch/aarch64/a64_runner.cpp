@@ -57,8 +57,25 @@ std::string unescape(const std::string& s) {
 
 } // namespace
 
+// The board from bsp_config.board, else from the BSP name (imx95verdin / imx95: i.MX95; others: virt)
+bool select_board(const sim::Config& config, Board& board) {
+    std::string name = lower(config.bsp_name);
+    if (const auto* v = find(config, "board")) name = lower(*v);
+    if (name == "imx95verdin" || name == "imx95" || name == "imx95-verdin" || name == "verdin-imx95") {
+        board = Board::Imx95;
+        return true;
+    }
+    if (find(config, "board") && name != "virt" && name != "qemu-virt") {
+        std::fprintf(stderr, "a64: unknown board '%s' (use virt or imx95)\n", name.c_str());
+        return false;
+    }
+    board = Board::Virt;
+    return true;
+}
+
 int run_system(const sim::Config& config) {
     BoardConfig bc;
+    if (!select_board(config, bc.board)) return 1;
     bc.num_cores = config.num_cores;
     bc.ram_size = config.memory_size;
     bc.cpu_hz = config.cpu_freq_hz;
@@ -70,7 +87,16 @@ int run_system(const sim::Config& config) {
     if (const auto* v = find(config, "mac")) mac = *v;
     if (const auto* v = find(config, "net_pcap")) net_pcap = *v;
     if (net_spec == "none") bc.nic = "none";
-    if (bc.nic != "auto" && bc.nic != "e1000" && bc.nic != "igb" && bc.nic != "none") {
+    if (bc.board == Board::Imx95) {
+        // The i.MX95's network ports sit in NETC: the network goes behind the ENETC model, there is no PCI controller.
+        // Default network: the user-mode NAT on the subnet the BSP's ENETC driver defaults to (192.168.1.100, gateway
+        // 192.168.1.1 = the host's loopback)
+        if (find(config, "nic") && bc.nic != "auto" && bc.nic != "none" && bc.nic != "enetc")
+            std::fprintf(stderr, "a64: the imx95 board's network controller is its ENETC; bsp_config.nic=%s is ignored\n",
+                         bc.nic.c_str());
+        if (bc.nic != "none") bc.nic = "enetc";
+        if (!find(config, "net")) net_spec = "user,net=192.168.1.0/24,host=192.168.1.1,dhcpstart=192.168.1.100";
+    } else if (bc.nic != "auto" && bc.nic != "e1000" && bc.nic != "igb" && bc.nic != "none") {
         std::fprintf(stderr, "a64: unknown network controller '%s' (use e1000, igb or none)\n", bc.nic.c_str());
         return 1;
     }
@@ -80,6 +106,7 @@ int run_system(const sim::Config& config) {
         if (const auto* v = find(config, "spin_yield")) bc.spin_yield = to_bool(*v);
         if (const auto* v = find(config, "stdin")) bc.serial_stdin = to_bool(*v);
         if (const auto* v = find(config, "trace_unknown_io")) bc.trace_unknown_io = to_bool(*v);
+        if (const auto* v = find(config, "trace_netc")) bc.trace_netc = to_bool(*v);
     } catch (const std::exception&) {
         std::fprintf(stderr, "a64: invalid numeric bsp_config value\n");
         return 1;
@@ -108,8 +135,9 @@ int run_system(const sim::Config& config) {
     machine.boot();
 
     const BoardConfig& used = machine.config();
-    std::fprintf(stderr, "[a64] virt board, %u x cortex-a72, %llu MiB RAM, %.2f GHz, %s; image %s (entry 0x%llx)\n",
-                 used.num_cores, static_cast<unsigned long long>(used.ram_size >> 20), static_cast<double>(used.cpu_hz) / 1e9,
+    std::fprintf(stderr, "[a64] %s board, %u x %s, %llu MiB RAM at 0x%llx, %.2f GHz, %s; image %s (entry 0x%llx)\n",
+                 machine.board_name(), used.num_cores, machine.cpu_name(), static_cast<unsigned long long>(used.ram_size >> 20),
+                 static_cast<unsigned long long>(machine.ram_base()), static_cast<double>(used.cpu_hz) / 1e9,
                  used.real_time ? "real-time" : "as fast as possible", config.kernel_image.c_str(),
                  static_cast<unsigned long long>(machine.entry_point()));
 

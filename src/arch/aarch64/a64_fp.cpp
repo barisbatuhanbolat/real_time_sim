@@ -323,10 +323,8 @@ bool op_fmov_imm(Cpu& c, const Insn& i) {
 
 // ---- conversions with integers ----
 // int -> fp: a = 1 signed, b = source 64-bit, c (field) = destination double, d = fraction bits
-bool op_cvtf(Cpu& c, const Insn& i) {
-    FP_CHECK(c);
+void int_to_fp(Cpu& c, const Insn& i, uint64_t raw) {
     RoundGuard g(c);
-    const uint64_t raw = c.x[i.rn];
     const double scale = i.d ? std::ldexp(1.0, -static_cast<int>(i.d)) : 1.0;
     if (i.c) {   // double
         double r;
@@ -339,36 +337,54 @@ bool op_cvtf(Cpu& c, const Insn& i) {
         else r = i.b ? static_cast<float>(raw) : static_cast<float>(static_cast<uint32_t>(raw));
         set_s(c, i.rd, i.d ? static_cast<float>(static_cast<double>(r) * scale) : r);
     }
+}
+
+bool op_cvtf(Cpu& c, const Insn& i) {
+    FP_CHECK(c);
+    int_to_fp(c, i, c.x[i.rn]);
+    return true;
+}
+
+// SCVTF / UCVTF (scalar AdvSIMD): the integer is the low element of a vector register, as wide as the result
+bool op_simd_cvtf(Cpu& c, const Insn& i) {
+    FP_CHECK(c);
+    int_to_fp(c, i, c.v[i.rn][0]);
     return true;
 }
 
 // fp -> int with saturation: a = 1 signed, b = destination 64-bit, c = source double, d = fraction bits,
 // imm = rounding (0 N, 1 P, 2 M, 3 Z, 4 A)
+uint64_t fp_to_int(const Cpu& c, const Insn& i) {
+    double v = i.c ? get_d(c, i.rn) : static_cast<double>(get_s(c, i.rn));
+    if (std::isnan(v)) return 0;
+    if (i.d) v = std::ldexp(v, i.d);
+    v = round_int(v, static_cast<unsigned>(i.imm));
+    if (i.a) {
+        const double lo = i.b ? -9223372036854775808.0 : -2147483648.0;
+        const double hi = i.b ? 9223372036854775808.0 : 2147483648.0;
+        int64_t s;
+        if (v >= hi) s = i.b ? std::numeric_limits<int64_t>::max() : std::numeric_limits<int32_t>::max();
+        else if (v < lo) s = i.b ? std::numeric_limits<int64_t>::min() : std::numeric_limits<int32_t>::min();
+        else s = static_cast<int64_t>(v);
+        return i.b ? static_cast<uint64_t>(s) : static_cast<uint32_t>(static_cast<int32_t>(s));
+    }
+    const double hi = i.b ? 18446744073709551616.0 : 4294967296.0;
+    if (v <= 0) return 0;
+    if (v >= hi) return i.b ? ~0ull : 0xFFFFFFFFull;
+    return static_cast<uint64_t>(v);
+}
+
 bool op_fcvt_int(Cpu& c, const Insn& i) {
     FP_CHECK(c);
-    double v = i.c ? get_d(c, i.rn) : static_cast<double>(get_s(c, i.rn));
-    uint64_t r;
-    if (std::isnan(v)) {
-        r = 0;
-    } else {
-        if (i.d) v = std::ldexp(v, i.d);
-        v = round_int(v, static_cast<unsigned>(i.imm));
-        if (i.a) {
-            const double lo = i.b ? -9223372036854775808.0 : -2147483648.0;
-            const double hi = i.b ? 9223372036854775808.0 : 2147483648.0;
-            int64_t s;
-            if (v >= hi) s = i.b ? std::numeric_limits<int64_t>::max() : std::numeric_limits<int32_t>::max();
-            else if (v < lo) s = i.b ? std::numeric_limits<int64_t>::min() : std::numeric_limits<int32_t>::min();
-            else s = static_cast<int64_t>(v);
-            r = i.b ? static_cast<uint64_t>(s) : static_cast<uint32_t>(static_cast<int32_t>(s));
-        } else {
-            const double hi = i.b ? 18446744073709551616.0 : 4294967296.0;
-            if (v <= 0) r = 0;
-            else if (v >= hi) r = i.b ? ~0ull : 0xFFFFFFFFull;
-            else r = static_cast<uint64_t>(v);
-        }
-    }
-    c.x[i.rd] = r;
+    c.x[i.rd] = fp_to_int(c, i);
+    return true;
+}
+
+// FCVT{N,P,M,Z,A}{S,U} (scalar AdvSIMD): the result goes to the low element of a vector register
+bool op_simd_fcvt_int(Cpu& c, const Insn& i) {
+    FP_CHECK(c);
+    c.v[i.rd][0] = fp_to_int(c, i);
+    c.v[i.rd][1] = 0;
     return true;
 }
 
@@ -674,6 +690,102 @@ bool op_simd_ld1st1(Cpu& c, const Insn& i) {
     return true;
 }
 
+// LD1 / ST1 (single structure) and LD1R: a = esize, b = load, c = post-index, d = lane, imm = 1 replicate (LD1R),
+// ra = Q (LD1R), rm = post-index register (ZR: immediate)
+bool op_simd_ld1st1_lane(Cpu& c, const Insn& i) {
+    FP_CHECK(c);
+    const unsigned es = i.a;
+    const uint64_t a = c.x[i.rn];
+    uint64_t v = 0;
+    if (i.b) {
+        switch (es) {
+        case 1: v = mem_rd<uint8_t>(c, a); break;
+        case 2: v = mem_rd<uint16_t>(c, a); break;
+        case 4: v = mem_rd<uint32_t>(c, a); break;
+        default: v = mem_rd<uint64_t>(c, a); break;
+        }
+        if (i.imm) {
+            for (unsigned k = 0; k < (i.ra ? 16u : 8u) / es; ++k) set_elem(c, i.rd, k, es, v);
+            clear_high(c, i.rd, i.ra);
+        } else {
+            set_elem(c, i.rd, i.d, es, v);
+        }
+    } else {
+        v = elem(c, i.rd, i.d, es);
+        switch (es) {
+        case 1: mem_wr<uint8_t>(c, a, static_cast<uint8_t>(v)); break;
+        case 2: mem_wr<uint16_t>(c, a, static_cast<uint16_t>(v)); break;
+        case 4: mem_wr<uint32_t>(c, a, static_cast<uint32_t>(v)); break;
+        default: mem_wr<uint64_t>(c, a, v); break;
+        }
+    }
+    if (i.c) c.x[i.rn] = i.rm == ZR ? a + es : a + c.x[i.rm];
+    return true;
+}
+
+// UZP1 / TRN1 / ZIP1 / UZP2 / TRN2 / ZIP2: a = 0..2 UZP / TRN / ZIP, c = part (1 = the "2" form), b = esize, ra = Q
+bool op_simd_perm(Cpu& c, const Insn& i) {
+    FP_CHECK(c);
+    const unsigned es = i.b, lanes = (i.ra ? 16u : 8u) / es, half = lanes / 2, part = i.c;
+    uint8_t out[16] = {};
+    auto put = [&](unsigned k, uint64_t v) { std::memcpy(out + k * es, &v, es); };
+    for (unsigned k = 0; k < lanes; ++k) {
+        switch (i.a) {
+        case 0: {   // UZP: even (odd) elements of n:m
+            const unsigned src = 2 * k + part;
+            put(k, src < lanes ? elem(c, i.rn, src, es) : elem(c, i.rm, src - lanes, es));
+            break;
+        }
+        case 1:   // TRN: pairs from n and m
+            put(k, (k & 1) ? elem(c, i.rm, (k & ~1u) + part, es) : elem(c, i.rn, k + part, es));
+            break;
+        default:   // ZIP: interleave the low (high) halves
+            put(k, (k & 1) ? elem(c, i.rm, part * half + k / 2, es) : elem(c, i.rn, part * half + k / 2, es));
+            break;
+        }
+    }
+    std::memcpy(vb(c, i.rd), out, 16);
+    clear_high(c, i.rd, i.ra);
+    return true;
+}
+
+// TBL / TBX: a = table registers, b = 1 TBX, ra = Q, rn = first table register, rm = indices
+bool op_simd_tbl(Cpu& c, const Insn& i) {
+    FP_CHECK(c);
+    uint8_t table[64], out[16];
+    for (unsigned k = 0; k < i.a; ++k) std::memcpy(table + 16 * k, vb(c, (i.rn + k) & 31), 16);
+    std::memcpy(out, vb(c, i.rd), 16);
+    const uint8_t* idx = vb(c, i.rm);
+    for (unsigned k = 0; k < (i.ra ? 16u : 8u); ++k) {
+        if (idx[k] < 16 * i.a) out[k] = table[idx[k]];
+        else if (!i.b) out[k] = 0;
+    }
+    std::memcpy(vb(c, i.rd), out, 16);
+    clear_high(c, i.rd, i.ra);
+    return true;
+}
+
+// ADDHN / SUBHN / RADDHN / RSUBHN: a = bit 0 subtract, bit 1 round; b = destination esize, ra = Q (write the upper half)
+bool op_simd_hn(Cpu& c, const Insn& i) {
+    FP_CHECK(c);
+    const unsigned es = i.b, bits_es = 8 * es;
+    uint64_t out = 0;
+    for (unsigned k = 0; k < 8u / es; ++k) {
+        const uint64_t n = elem(c, i.rn, k, 2 * es), m = elem(c, i.rm, k, 2 * es);
+        uint64_t s = (i.a & 1) ? n - m : n + m;
+        if (i.a & 2) s += 1ull << (bits_es - 1);
+        const uint64_t r = s >> bits_es;
+        std::memcpy(reinterpret_cast<uint8_t*>(&out) + k * es, &r, es);
+    }
+    if (i.ra) {
+        c.v[i.rd][1] = out;
+    } else {
+        c.v[i.rd][0] = out;
+        c.v[i.rd][1] = 0;
+    }
+    return true;
+}
+
 // ---- decoding ----
 
 bool decode_scalar_fp(Insn& d, uint32_t raw) {
@@ -849,7 +961,57 @@ bool decode_simd(Insn& d, uint32_t raw) {
     d.rn = static_cast<uint8_t>(bits(raw, 9, 5));
     d.rm = static_cast<uint8_t>(bits(raw, 20, 16));
     d.ra = static_cast<uint8_t>(q);
-    if (bit(raw, 31) || bit(raw, 28)) return false;   // scalar SIMD forms: not implemented
+    // Scalar two-register misc: conversions between integers and fp in vector registers, compares with zero,
+    // ABS / NEG (other scalar SIMD forms are not implemented)
+    if (bits(raw, 31, 30) == 1 && bits(raw, 28, 24) == 0x1E && bits(raw, 21, 17) == 0x10 && bits(raw, 11, 10) == 2) {
+        const uint32_t opcode = bits(raw, 16, 12), sz = bit(raw, 22), hi = bit(raw, 23);
+        d.ra = 0;
+        d.d = 0;
+        if (opcode == 0x1D && !hi) {   // SCVTF / UCVTF
+            d.a = static_cast<uint8_t>(!u);
+            d.b = d.c = static_cast<uint8_t>(sz);
+            d.fn = op_simd_cvtf;
+            return true;
+        }
+        if (opcode == 0x1A || opcode == 0x1B || (opcode == 0x1C && !hi)) {   // FCVT{N,M,A,P,Z}{S,U}
+            static constexpr uint8_t rmode[2][3] = {{0, 2, 4}, {1, 3, 0}};   // N M A / P Z
+            d.a = static_cast<uint8_t>(!u);
+            d.b = d.c = static_cast<uint8_t>(sz);
+            d.imm = rmode[hi][opcode - 0x1A];
+            d.fn = op_simd_fcvt_int;
+            return true;
+        }
+        if (size != 3) return false;
+        switch (opcode) {
+        case 0x08: d.a = u ? M_CMGE0 : M_CMGT0; break;
+        case 0x09: d.a = u ? M_CMLE0 : M_CMEQ0; break;
+        case 0x0A: if (u) return false; d.a = M_CMLT0; break;
+        case 0x0B: d.a = u ? M_NEG : M_ABS; break;
+        default: return false;
+        }
+        d.b = 8;   // one 64-bit lane, upper half cleared
+        d.fn = op_simd_2misc;
+        return true;
+    }
+    // Scalar shift by immediate: SSHR / USHR / SHL on a 64-bit element
+    if (bits(raw, 31, 30) == 1 && bits(raw, 28, 23) == 0x3E && bit(raw, 10)) {
+        const uint32_t immh = bits(raw, 22, 19), immhb = bits(raw, 22, 16), opcode = bits(raw, 15, 11);
+        if (!(immh & 8)) return false;
+        d.ra = 0;
+        d.b = 8;
+        if (opcode == 0x00) {
+            d.a = u ? 0 : 1;
+            d.c = static_cast<uint8_t>(128 - immhb);
+        } else if (opcode == 0x0A && !u) {
+            d.a = 2;
+            d.c = static_cast<uint8_t>(immhb - 64);
+        } else {
+            return false;
+        }
+        d.fn = op_simd_shift;
+        return true;
+    }
+    if (bit(raw, 31) || bit(raw, 28)) return false;   // other scalar SIMD forms: not implemented
     // EXT
     if (bits(raw, 29, 24) == 0x2E && bits(raw, 23, 21) == 0 && !bit(raw, 15) && !bit(raw, 10)) {
         const uint32_t imm4 = bits(raw, 14, 11);
@@ -944,9 +1106,34 @@ bool decode_simd(Insn& d, uint32_t raw) {
         d.fn = op_simd_copy;
         return true;
     }
-    if (!bit(raw, 21)) return false;   // permutes / TBL: not implemented
+    if (!bit(raw, 21)) {
+        if (bits(raw, 29, 24) != 0x0E || bit(raw, 15)) return false;
+        if (bits(raw, 11, 10) == 2) {   // UZP1 / TRN1 / ZIP1 / UZP2 / TRN2 / ZIP2
+            const uint32_t opcode = bits(raw, 14, 12);
+            if ((opcode & 3) == 0 || (size == 3 && !q)) return false;
+            d.a = static_cast<uint8_t>((opcode & 3) - 1);
+            d.b = static_cast<uint8_t>(1u << size);
+            d.c = static_cast<uint8_t>(opcode >> 2);
+            d.fn = op_simd_perm;
+            return true;
+        }
+        if (bits(raw, 11, 10) == 0 && size == 0) {   // TBL / TBX
+            d.a = static_cast<uint8_t>(bits(raw, 14, 13) + 1);
+            d.b = static_cast<uint8_t>(bit(raw, 12));
+            d.fn = op_simd_tbl;
+            return true;
+        }
+        return false;
+    }
     const unsigned es = 1u << size;
     d.b = static_cast<uint8_t>(es);
+    if (bits(raw, 11, 10) == 0) {   // three different: only the narrowing high-half adds / subtracts
+        const uint32_t opcode = bits(raw, 15, 12);
+        if (size == 3 || (opcode != 0x4 && opcode != 0x6)) return false;
+        d.a = static_cast<uint8_t>((opcode == 0x6 ? 1 : 0) | (u << 1));   // ADDHN SUBHN RADDHN RSUBHN
+        d.fn = op_simd_hn;
+        return true;
+    }
     if (bit(raw, 10)) {   // three same
         const uint32_t opcode = bits(raw, 15, 11);
         if (opcode == 0x03) {
@@ -1029,6 +1216,39 @@ bool decode_fp_simd(Insn& d, uint32_t raw) {
 
 // AdvSIMD load / store multiple structures (LD1 / ST1 only)
 bool decode_simd_ldst(Insn& d, uint32_t raw) {
+    // LD1 / ST1 (single structure) and LD1R; other element counts are not implemented
+    if (!bit(raw, 31) && bits(raw, 29, 24) == 0x0D) {
+        const uint32_t q = bit(raw, 30), post = bit(raw, 23), l = bit(raw, 22), opcode = bits(raw, 15, 13);
+        const uint32_t s = bit(raw, 12), size = bits(raw, 11, 10);
+        if (bit(raw, 21) || (!post && bits(raw, 20, 16) != 0)) return false;
+        unsigned es, lane = 0;
+        d.imm = 0;
+        switch (opcode) {
+        case 0: es = 1; lane = q << 3 | s << 2 | size; break;
+        case 2: if (size & 1) return false; es = 2; lane = q << 2 | s << 1 | size >> 1; break;
+        case 4:
+            if (size == 0) { es = 4; lane = q << 1 | s; }
+            else if (size == 1 && !s) { es = 8; lane = q; }
+            else return false;
+            break;
+        case 6:   // LD1R
+            if (!l || s) return false;
+            es = 1u << size;
+            d.imm = 1;
+            break;
+        default: return false;
+        }
+        d.rd = static_cast<uint8_t>(bits(raw, 4, 0));
+        d.rn = static_cast<uint8_t>(bits(raw, 9, 5));   // SP allowed
+        d.rm = bits(raw, 20, 16) == 31 ? ZR : static_cast<uint8_t>(bits(raw, 20, 16));
+        d.ra = static_cast<uint8_t>(q);
+        d.a = static_cast<uint8_t>(es);
+        d.b = static_cast<uint8_t>(l);
+        d.c = static_cast<uint8_t>(post);
+        d.d = static_cast<uint8_t>(lane);
+        d.fn = op_simd_ld1st1_lane;
+        return true;
+    }
     if (bit(raw, 31) || bits(raw, 29, 24) != 0x0C || (bit(raw, 23) == 0 && bits(raw, 21, 16) != 0)) return false;
     const uint32_t post = bit(raw, 23), l = bit(raw, 22), opcode = bits(raw, 15, 12);
     unsigned regs;

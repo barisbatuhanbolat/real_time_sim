@@ -439,6 +439,7 @@ const char* ConfigLoader::arch_to_string(arch::ArchId a) {
 arch::ArchId ConfigLoader::arch_for_bsp(const std::string& bsp_name) {
     std::string b = lower(bsp_name);
     if (b == "qemu-virt" || b == "virt" || b == "qemu-raspi3" || b == "generic-aarch64") return arch::ArchId::AARCH64;
+    if (b == "imx95verdin" || b == "imx95" || b == "imx95-verdin" || b == "verdin-imx95") return arch::ArchId::AARCH64;
     if (b == "qemu-ppc" || b == "generic-ppc32") return arch::ArchId::PPC32;
     if (b == "qemu-ppc64" || b == "generic-ppc64") return arch::ArchId::PPC64;
     if (b == "qemu-x86" || b == "qemu-x86_64" || b == "qemu_x86" || b == "generic-x86_64" ||
@@ -640,6 +641,14 @@ void ConfigLoader::apply_bsp_defaults(Config& config) {
         (b == "generic" && config.arch == arch::ArchId::AARCH64)) {
         // QEMU virt: DRAM at 1GB, kernel at +512KB (arm64 boot protocol), DTB at the base
         set_layout(config, 0x40000000, 0x80000, 0x0, 0x4000000);
+    } else if (b == "imx95verdin" || b == "imx95" || b == "imx95-verdin" || b == "verdin-imx95") {
+        // NXP i.MX95 (GzIS imx95verdin): DDR at 2 GiB, 16 GiB as the BSP's memory table,
+        // 6 Cortex-A55; the .pack runs in place from its .download area
+        set_layout(config, 0x80000000, 0x10010000, 0x0, 0x4000000);
+        config.num_cores = 6;
+        config.memory_size = 16ull << 30;
+        config.cpu_model = "cortex-a55";
+        config.real_time = true;
     } else if (b == "qemu-raspi3") {
         set_layout(config, 0x0, 0x80000, 0x100, 0x2000000);
         config.memory_size = std::min<uint64_t>(config.memory_size, 0x3C000000);

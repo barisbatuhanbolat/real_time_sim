@@ -1036,14 +1036,23 @@ bool Machine::load_image(const std::string& path, std::string& error) {
             error = path + ": pack type " + std::to_string(pack_type) + " is not bootable (configuration packs cannot be run)";
             return false;
         }
-        // Records start at 0x40: u64 size, ..., u64 type at +0x18, payload at +0x78
+        // Records start at 0x40: u64 offset to next, u64 offset to data, u64 header size, u32 type at +0x18.
+        // A base process object's data starts with i64 offsetElf (relative to the data): the ELF is at
+        // rec + offsetData + offsetElf (+0x80 in .PCKv2.3 packs; older packs had it at +0x78).
         size_t rec = 0x40, image_elf = 0;
         for (uint32_t k = 0; k < objects && rec + 0x78 <= d.size(); ++k) {
             uint64_t size = 0, type = 0;
             get(d, rec, size);
             get(d, rec + 0x18, type);
             if (cfg_.verbose) std::fprintf(stderr, "[x86] pack object %u: type %" PRIu64 " at 0x%zx size 0x%" PRIx64 "\n", k, type, rec, size);
-            if (type == 1 && !image_elf && std::memcmp(d.data() + rec + 0x78, "\x7f" "ELF", 4) == 0) image_elf = rec + 0x78;
+            if (type == 1 && !image_elf) {
+                uint64_t off_data = 0, off_elf = 0;
+                size_t at = 0;
+                if (get(d, rec + 0x08, off_data) && off_data < d.size() && get(d, rec + off_data, off_elf) && off_elf < d.size())
+                    at = rec + off_data + off_elf;
+                for (size_t cand : {at, rec + 0x78})
+                    if (cand && cand + 4 <= d.size() && std::memcmp(d.data() + cand, "\x7f" "ELF", 4) == 0) { image_elf = cand; break; }
+            }
             if (size == 0) break;
             rec += static_cast<size_t>(size);
             rec = (rec + 7) & ~static_cast<size_t>(7);

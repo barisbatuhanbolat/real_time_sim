@@ -286,10 +286,12 @@ uint64_t sysreg_read(Cpu& c, uint32_t key) {
     Machine& m = *c.m;
     switch (key) {
     // identification
-    case K(3, 0, 0, 0, 0): return 0x410FD083;   // MIDR_EL1: Cortex-A72 r0p3
+    case K(3, 0, 0, 0, 0):                      // MIDR_EL1: Cortex-A55 r2p0 (imx95) / Cortex-A72 r0p3 (virt)
+        return m.board() == Board::Imx95 ? 0x412FD050 : 0x410FD083;
     case K(3, 0, 0, 0, 5): return c.mpidr;
     case K(3, 0, 0, 0, 6): return 0;            // REVIDR
-    case K(3, 0, 0, 4, 0): return 0x11;         // ID_AA64PFR0: EL0 / EL1 AArch64, FP and AdvSIMD
+    case K(3, 0, 0, 4, 0):                      // ID_AA64PFR0: EL0 / EL1 AArch64, FP and AdvSIMD (+ GICv3 system registers)
+        return m.gic().version() == 3 ? 0x01000011 : 0x11;
     case K(3, 0, 0, 4, 1): return 0;
     case K(3, 0, 0, 5, 0): return 0x10305106;   // ID_AA64DFR0
     case K(3, 0, 0, 5, 1): return 0;
@@ -369,6 +371,7 @@ uint64_t sysreg_read(Cpu& c, uint32_t key) {
     default:
         break;
     }
+    if (uint64_t v = 0; m.gic().icc_read(c, key, v)) return v;   // GICv3 CPU interface
     if ((key >> 11) == ((3u << 3) | 3u) && ((key >> 7) & 0xF) == 14 && ((key >> 3) & 0xF) >= 8) {
         // PMEVCNTRn_EL0 / PMEVTYPERn_EL0
         const unsigned n = (((key >> 3) & 3) << 3) | (key & 7);
@@ -481,6 +484,7 @@ void sysreg_write(Cpu& c, uint32_t key, uint64_t v) {
     default:
         break;
     }
+    if (m.gic().icc_write(c, key, v)) return;   // GICv3 CPU interface
     if ((key >> 11) == ((3u << 3) | 3u) && ((key >> 7) & 0xF) == 14 && ((key >> 3) & 0xF) >= 8) {
         const unsigned n = (((key >> 3) & 3) << 3) | (key & 7);
         if (n < 8) {

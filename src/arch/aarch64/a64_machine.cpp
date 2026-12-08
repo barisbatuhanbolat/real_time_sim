@@ -31,12 +31,16 @@ constexpr uint64_t SCTLR_RESET = 0x30D00800ull;
 // Construction
 
 Machine::Machine(const BoardConfig& cfg) : cfg_(cfg) {
-    cfg_.num_cores = std::clamp<uint32_t>(cfg_.num_cores, 1, 8);   // GICv2: at most 8 cores
+    const bool imx = cfg_.board == Board::Imx95;
+    // virt: GICv2 serves at most 8 cores; imx95: the SoC has 6 (the BSP parks any other core)
+    cfg_.num_cores = std::clamp<uint32_t>(cfg_.num_cores, 1, imx ? IMX_MAX_CORES : 8);
     if (cfg_.cpu_hz == 0) cfg_.cpu_hz = 1000000000ull;
-    if (cfg_.counter_hz == 0) cfg_.counter_hz = 62500000ull;
+    if (cfg_.counter_hz == 0) cfg_.counter_hz = imx ? 24000000ull : 62500000ull;
     if (cfg_.quantum == 0) cfg_.quantum = 20000;
-    if (cfg_.nic == "auto") cfg_.nic = "e1000";
-    // RAM from 0x40000000 up to the 256 GiB of QEMU's low memory map
+    if (cfg_.nic == "auto") cfg_.nic = imx ? "enetc" : "e1000";
+    // virt: RAM from 0x40000000 up to the 256 GiB of QEMU's low memory map;
+    // imx95: DDR from 0x80000000 (the BSP's memory table reaches 0x47FFFFFFF: 16 GiB)
+    ram_base_ = imx ? IMX_RAM_BASE : RAM_BASE;
     ram_size_ = std::clamp<uint64_t>(cfg_.ram_size & ~0xFFFull, 16ull << 20, 255ull << 30);
     ram_alloc_ = static_cast<size_t>(ram_size_);
     void* p = mmap(nullptr, ram_alloc_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -53,22 +57,28 @@ Machine::Machine(const BoardConfig& cfg) : cfg_(cfg) {
     for (uint32_t i = 0; i < cfg_.num_cores; ++i) {
         auto c = std::make_unique<Cpu>();
         c->id = i;
-        c->mpidr = 0x80000000ull | i;
+        // virt: Aff0 = core (Cortex-A72); imx95: Cortex-A55 in a DSU cluster, MT set, Aff1 = core
+        c->mpidr = imx ? (0x81000000ull | (static_cast<uint64_t>(i) << 8)) : (0x80000000ull | i);
         c->m = this;
         cpus_.push_back(std::move(c));
     }
 
-    gic_ = std::make_unique<Gicv2>(*this, cfg_.num_cores);
+    timers_ = std::make_unique<CoreTimers>(*this);
+    add_timed(timers_.get());
+    if (imx) build_imx95();
+    else build_virt();
+    uart_->console().set_waiter(&waiter_);
+    if (!cfg_.serial_wait_for.empty()) uart_->console().hold_input_until(cfg_.serial_wait_for);
+    if (!cfg_.serial_input.empty()) uart_->console().inject(cfg_.serial_input);
+}
+
+void Machine::build_virt() {
+    gic_ = std::make_unique<Gic>(*this, cfg_.num_cores, 2, 288);   // 32 private + 256 SPIs, as QEMU
     map_mmio(GICD_BASE, 0x10000, gic_.get());
     map_mmio(GICC_BASE, 0x10000, &gic_->cpu_interface());
     v2m_ = std::make_unique<Gicv2m>(*gic_);
     map_mmio(GICV2M_BASE, 0x1000, v2m_.get());
-    timers_ = std::make_unique<CoreTimers>(*this);
-    add_timed(timers_.get());
     uart_ = std::make_unique<Pl011>(*this, SPI_UART, cfg_.serial_log, cfg_.serial_stdin);
-    uart_->console().set_waiter(&waiter_);
-    if (!cfg_.serial_wait_for.empty()) uart_->console().hold_input_until(cfg_.serial_wait_for);
-    if (!cfg_.serial_input.empty()) uart_->console().inject(cfg_.serial_input);
     map_mmio(UART_BASE, 0x1000, uart_.get());
     rtc_ = std::make_unique<Pl031>(*this);
     map_mmio(RTC_BASE, 0x1000, rtc_.get());
@@ -79,7 +89,25 @@ Machine::Machine(const BoardConfig& cfg) : cfg_(cfg) {
     map_mmio(PCIE_ECAM_HIGH, PCIE_ECAM_HIGH_SIZE, ecam_high_.get());
 }
 
+void Machine::build_imx95() {
+    gic_ = std::make_unique<Gic>(*this, cfg_.num_cores, 3, 1024);
+    map_mmio(IMX_GICD_BASE, 0x10000, gic_.get());
+    map_mmio(IMX_GICR_BASE, cfg_.num_cores * Gic::REDIST_STRIDE, &gic_->redistributors());
+    uart_ = std::make_unique<Lpuart>(*this, IMX_SPI_LPUART1, cfg_.serial_log, cfg_.serial_stdin);
+    map_mmio(IMX_LPUART1_BASE, 0x10000, uart_.get());
+    auto scmi = std::make_unique<ImxScmi>(*this);
+    map_mmio(IMX_MU_BASE, 0x2000, scmi.get());
+    scmi_ = scmi.get();
+    board_devices_.push_back(std::move(scmi));
+    auto netc = std::make_unique<ImxNetc>(*this, cfg_.trace_netc);
+    map_mmio(ImxNetc::BASE, ImxNetc::SIZE, netc.get());
+    netc_ = netc.get();
+    add_timed(netc_);
+    board_devices_.push_back(std::move(netc));
+}
+
 Machine::~Machine() {
+    if (netc_) netc_->detach();   // its backend wakes waiter_, which goes before board_devices_
     uart_->console().set_waiter(nullptr);
     uart_->console().flush();
     if (ram_) {
@@ -136,7 +164,7 @@ bool Machine::phys_write(uint64_t pa, const void* src, size_t n) {
 }
 
 CodePage* Machine::code_page(uint64_t pa_page) {
-    const uint64_t i = (pa_page - RAM_BASE) >> 12;
+    const uint64_t i = (pa_page - ram_base_) >> 12;
     CodePage* p = code_pages_[i];
     if (A64_LIKELY(p)) return p;
     code_store_.push_back(std::make_unique<CodePage>());
@@ -175,7 +203,7 @@ void Machine::apply_invalidations() {
     for (const auto& [pa, n] : pending_inval_) {
         const uint64_t first = pa & ~3ull, last = (pa + n - 1) & ~3ull;
         for (uint64_t a = first; a <= last; a += 4) {
-            const uint64_t i = (a - RAM_BASE) >> 12;
+            const uint64_t i = (a - ram_base_) >> 12;
             CodePage* p = i < code_pages_.size() ? code_pages_[i] : nullptr;
             if (!p) continue;
             // the word itself and the branches up to 8 instructions after it (their loop analysis read it)
@@ -411,7 +439,20 @@ uint64_t Machine::total_instructions() const {
 void Machine::queue_serial_input(const std::string& s) { uart_->console().inject(s); }
 
 bool Machine::attach_network(const std::string& spec, const std::string& mac_text, const std::string& pcap, std::string& error) {
-    PciHost::Function* fn = pci_->find(1u << 3);   // 00:01.0
+    if (netc_) {
+        // imx95: the network sits behind the ENETC ports; the GzIS driver picks its own MAC address
+        if (netc_->attached()) {
+            error = "the ENETC ports already have a network";
+            return false;
+        }
+        if (!mac_text.empty())
+            std::fprintf(stderr, "a64: bsp_config.mac is ignored on the imx95 board: the ENETC driver sets its own address\n");
+        auto backend = net::create_backend(spec, error);
+        if (!backend) return false;
+        backend->set_rx_notify([this] { waiter_.notify(); });
+        return netc_->attach(std::move(backend), pcap, error);
+    }
+    PciHost::Function* fn = pci_ ? pci_->find(1u << 3) : nullptr;   // 00:01.0
     if (!fn || nic_) {
         error = "no network controller on this board (bsp_config.nic=none)";
         return false;
@@ -601,7 +642,7 @@ RunResult Machine::run(uint64_t max_cycles, uint64_t max_instructions, uint64_t 
                 break;
             }
             if (next == UINT64_MAX) {
-                if (!uart_->console().input_possible() && !nic_) {
+                if (!uart_->console().input_possible() && !nic_ && !(netc_ && netc_->attached())) {
                     res.stop_reason = "all cores halted with no pending events";
                     break;
                 }
@@ -734,7 +775,15 @@ bool Machine::load_image(const std::string& path, std::string& error) {
             get(d, rec + 0x18, type);
             if (cfg_.verbose)
                 std::fprintf(stderr, "[a64] pack object %u: type %" PRIu64 " at 0x%zx size 0x%" PRIx64 "\n", k, type, rec, size);
-            if (type == 1 && !image_elf && std::memcmp(d.data() + rec + 0x78, "\x7f" "ELF", 4) == 0) image_elf = rec + 0x78;
+            // base process object: ELF at rec + offsetData + offsetElf (+0x80 in .PCKv2.3 packs, +0x78 in older ones)
+            if (type == 1 && !image_elf) {
+                uint64_t off_data = 0, off_elf = 0;
+                size_t at = 0;
+                if (get(d, rec + 0x08, off_data) && off_data < d.size() && get(d, rec + off_data, off_elf) && off_elf < d.size())
+                    at = rec + off_data + off_elf;
+                for (size_t cand : {at, rec + 0x78})
+                    if (cand && cand + 4 <= d.size() && std::memcmp(d.data() + cand, "\x7f" "ELF", 4) == 0) { image_elf = cand; break; }
+            }
             if (size == 0) break;
             rec += static_cast<size_t>(size);
             rec = (rec + 7) & ~static_cast<size_t>(7);
@@ -840,7 +889,7 @@ void Machine::dump_cpu(std::FILE* out, const Cpu& c) const {
 
 void Machine::print_statistics(std::FILE* out) const {
     const uint64_t instr = total_instructions();
-    std::fprintf(out, "AArch64 virt machine statistics (%u cores, %.3f GHz, counter %.1f MHz)\n", num_cpus(),
+    std::fprintf(out, "AArch64 %s machine statistics (%u cores, %.3f GHz, counter %.1f MHz)\n", board_name(), num_cpus(),
                  static_cast<double>(cfg_.cpu_hz) / 1e9, static_cast<double>(cfg_.counter_hz) / 1e6);
     std::fprintf(out, "  simulated time      : %.6f s\n", static_cast<double>(cycles_to_ns(now_)) / 1e9);
     std::fprintf(out, "  instructions        : %" PRIu64 "\n", instr);
@@ -857,6 +906,11 @@ void Machine::print_statistics(std::FILE* out) const {
     std::fprintf(out, "  spin yields         : %" PRIu64 "\n", stat_yields);
     std::fprintf(out, "  TLB flushes / walks : %" PRIu64 " / %" PRIu64 "\n", stat_tlb_flushes, stat_walks);
     std::fprintf(out, "  serial bytes out/in : %" PRIu64 " / %" PRIu64 "\n", uart_->console().bytes_out(), uart_->console().bytes_in());
+    if (scmi_) std::fprintf(out, "  SCMI messages       : %" PRIu64 "\n", scmi_->messages());
+    if (netc_) {
+        std::fprintf(out, "  NETC commands / MDIO: %" PRIu64 " / %" PRIu64 "\n", netc_->commands(), netc_->mdio_ops());
+        netc_->print_statistics(out);
+    }
     if (nic_) nic_->print_statistics(out);
 }
 
