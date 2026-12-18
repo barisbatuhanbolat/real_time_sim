@@ -59,7 +59,8 @@ std::string unescape(const std::string& s) {
 
 bool is_desktop_board(const std::string& bsp_name) {
     const std::string b = lower(bsp_name);
-    return b.find("desktop") != std::string::npos || b == "generic-x86_64" || b == "intel";
+    return b.find("desktop") != std::string::npos || b.find("xeon") != std::string::npos ||
+           b == "generic-x86_64" || b == "intel";
 }
 
 int run_system(const sim::Config& config) {

@@ -442,8 +442,10 @@ arch::ArchId ConfigLoader::arch_for_bsp(const std::string& bsp_name) {
     if (b == "imx95verdin" || b == "imx95" || b == "imx95-verdin" || b == "verdin-imx95") return arch::ArchId::AARCH64;
     if (b == "qemu-ppc" || b == "generic-ppc32") return arch::ArchId::PPC32;
     if (b == "qemu-ppc64" || b == "generic-ppc64") return arch::ArchId::PPC64;
+    if (b == "t2080rdb" || b == "t2080rdb_64" || b == "t2080rdb-64" || b == "t2080") return arch::ArchId::PPC64;
     if (b == "qemu-x86" || b == "qemu-x86_64" || b == "qemu_x86" || b == "generic-x86_64" ||
-        b == "desktop-intel" || b == "intel-desktop" || b == "desktopintel")
+        b == "desktop-intel" || b == "intel-desktop" || b == "desktopintel" ||
+        b == "xeonhpm3u" || b == "xeon-hpm3u" || b == "xeon_hpm3u" || b == "xeon")
         return arch::ArchId::X86_64;
     return arch::ArchId::INVALID; // "generic" and custom BSPs work with any architecture
 }
@@ -653,11 +655,29 @@ void ConfigLoader::apply_bsp_defaults(Config& config) {
         set_layout(config, 0x0, 0x80000, 0x100, 0x2000000);
         config.memory_size = std::min<uint64_t>(config.memory_size, 0x3C000000);
         config.cpu_model = "cortex-a53";
+    } else if (b == "t2080rdb" || b == "t2080rdb_64" || b == "t2080rdb-64" || b == "t2080") {
+        // NXP T2080 (GzIS t2080rdb): four e6500 cores at 1.8 GHz, 2 GiB DDR from 0; the .pack
+        // runs in place from its .download area
+        set_layout(config, 0x0, 0x8000000, 0x0, 0x2000000);
+        config.num_cores = 4;
+        config.memory_size = 2048ull << 20;
+        config.cpu_freq_hz = 1800000000ull;
+        config.cpu_model = "e6500";
+        config.real_time = true;
     } else if (b == "qemu-ppc" || b == "generic-ppc32" ||
                b == "qemu-ppc64" || b == "generic-ppc64" ||
                b == "generic") {
         // RAM from 0; image at 1MB, device tree / boot info at 64KB
         set_layout(config, 0x0, 0x100000, 0x10000, 0x2000000);
+    } else if (b == "xeonhpm3u" || b == "xeon-hpm3u" || b == "xeon_hpm3u" || b == "xeon") {
+        // Xeon D-1559 board (GzIS xeonHpm3u): the kernels wait for 12 cores and
+        // take the 1.5 GHz TSC from MSR_PLATFORM_INFO; runs on the desktop profile.
+        // 32 GiB as the board: older kernels (2604) use fixed regions up to 12 GiB.
+        set_layout(config, 0x0, 0x100000, 0x10000, 0x2000000);
+        config.num_cores = 12;
+        config.memory_size = 32ull << 30;
+        config.cpu_freq_hz = 1500000000ull;
+        config.real_time = true;
     } else if (arch_for_bsp(b) == arch::ArchId::X86_64) {
         // PC platform (GzIS qemu_x86 / desktopintel): the kernels are built for
         // four cores; the image places itself, so only RAM size matters.

@@ -118,7 +118,8 @@ void CLI::print_usage(const char* program_name) {
     std::cout << "  --help, -h                             Show this help\n";
     std::cout << "\nAny config-file key is accepted as --key=value. Numbers may be decimal or 0x-hex;\n";
     std::cout << "K/M/G suffixes are powers of 1000, except for memory sizes (powers of 1024).\n";
-    std::cout << "Boards: qemu-virt, qemu-raspi3 (aarch64), qemu-ppc, qemu-ppc64, qemu-x86,\n";
+    std::cout << "Boards: qemu-virt, imx95verdin, qemu-raspi3 (aarch64), qemu-ppc, qemu-ppc64,\n";
+    std::cout << "        qemu-x86, desktopintel, xeonhpm3u (x86_64), t2080rdb (ppc64),\n";
     std::cout << "        generic-aarch64, generic-ppc32, generic-ppc64, generic-x86_64\n";
     std::cout << "  --version, -v                          Show version\n";
 }

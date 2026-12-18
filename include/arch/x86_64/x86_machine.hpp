@@ -8,6 +8,9 @@
 //            the PIT, no MSR_PLATFORM_INFO.
 //   desktop  Intel desktop board (GzIS desktopintel BSP): LAPIC timer at
 //            100 MHz, TSC = MSR_PLATFORM_INFO ratio x 100 MHz, HPET present.
+//            Also runs the GzIS xeonHpm3u BSP (12 cores, 1.5 GHz); the Xeon D
+//            parts that board adds (IIO IOAPIC, I/OAT DMA, PCIe root ports)
+//            are absent, and the kernel reports them missing.
 //
 // Time
 //   Every core has a local cycle counter (TSC ticks, 1 instruction = 1 cycle).
@@ -200,12 +203,14 @@ public:
     int verbose() const { return cfg_.verbose; }
     // Yield the rest of this core's slice (spin detected)
     void yield(Cpu& c) { c.slice_end = c.cycles; c.stop_block = true; }
+    // Polling loops the block classifier cannot see; true: the core yields
+    bool spin_watch(Cpu& c, uint64_t block_rip);
     bool platform_info_valid() const { return cfg_.profile == "desktop"; }
 
     // statistics
     uint64_t stat_blocks_decoded = 0, stat_block_invalidations = 0, stat_interrupts = 0,
              stat_exceptions = 0, stat_yields = 0, stat_idle_jumps = 0, stat_tlb_flushes = 0,
-             stat_block_flushes = 0, stat_idle_cycles = 0, stat_idle_loops = 0;
+             stat_block_flushes = 0, stat_idle_cycles = 0, stat_idle_loops = 0, stat_loop_yields = 0;
     uint64_t stat_slip_ns = 0;   // real time: how far simulated time fell behind the wall clock for good
 
 private:

@@ -282,6 +282,7 @@ uint32_t Machine::io_read(Cpu* cpu, uint16_t port, int size) {
 }
 
 void Machine::io_write(Cpu* cpu, uint16_t port, int size, uint32_t value) {
+    if (cpu && cpu->sw_on) cpu->note_store(0xFFFF000000000000ull | port, value, static_cast<uint64_t>(size));
     if (Device* d = io_map_[port].dev) {
         if (size == 1 || d->wide_io()) {
             d->write(cpu, port, size, value);
@@ -700,6 +701,102 @@ void Machine::process_devices(uint64_t now) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Spin watch
+//
+// classify_spin_loop only sees loops inside one block. A wait such as
+// "while (!all_cores_ready()) ;" calls out and spans several blocks without
+// PAUSE, so the core would burn its whole slice. Every SW_REARM instructions
+// the run loop watches the block it is about to enter: when the core comes
+// back to it with the same registers twice in a row, and the second
+// iteration stored the same values to the same places as the first, the
+// loop is at a fixed point. Only another core, a device or time can end it,
+// so the core gives up the rest of its slice, as it does for PAUSE.
+
+namespace {
+
+constexpr uint64_t SW_REARM = 8192;    // instructions between two watches
+constexpr uint64_t SW_WINDOW = 1024;   // longest loop iteration watched
+constexpr uint32_t SW_MAX_VISITS = 8;  // iterations that keep changing memory: give up
+
+constexpr size_t SPIN_STATE_SIZE = sizeof(Cpu::r) + 3 * 8 + 3 + 8 + sizeof(Cpu::segbase) + sizeof(Cpu::ymm) + 4 +
+                                   8 * 10 + 4;
+static_assert(SPIN_STATE_SIZE <= Cpu::SW_SNAP_SIZE, "spin watch snapshot buffer too small");
+
+// The state an iteration of a polling loop leaves unchanged
+void spin_state(const Cpu& c, uint8_t* out) {
+    size_t n = 0;
+    auto put = [&](const void* p, size_t len) {
+        std::memcpy(out + n, p, len);
+        n += len;
+    };
+    put(c.r, sizeof(c.r));
+    put(&c.lf_res, 8);
+    put(&c.lf_dst, 8);
+    put(&c.lf_src, 8);
+    put(&c.lf_op, 1);
+    put(&c.lf_sz, 1);
+    put(&c.cpl, 1);
+    put(&c.rflags, 8);
+    put(c.segbase, sizeof(c.segbase));
+    put(c.ymm, sizeof(c.ymm));
+    put(&c.mxcsr, 4);
+    for (const f80& v : c.st) put(&v, 10);   // the 80 significant bits
+    put(&c.fsw, 2);
+    put(&c.ftop, 1);
+    put(&c.ftag_valid, 1);
+}
+
+void spin_disarm(Cpu& c) {
+    c.sw_on = false;
+    c.sw_next = c.icount + SW_REARM;
+}
+
+} // namespace
+
+bool Machine::spin_watch(Cpu& c, uint64_t block_rip) {
+    if (!cfg_.spin_yield) {
+        c.sw_next = UINT64_MAX;
+        return false;
+    }
+    if (!c.sw_on) {
+        spin_state(c, c.sw_snap);
+        c.sw_rip = block_rip;
+        c.sw_hash = 0;
+        c.sw_visits = 0;
+        c.sw_until = c.icount + SW_WINDOW;
+        c.sw_on = true;
+        c.sw_next = 0;   // look at every block entry while armed
+        return false;
+    }
+    if (block_rip != c.sw_rip) {
+        if (c.icount > c.sw_until) spin_disarm(c);
+        return false;
+    }
+    uint8_t now[SPIN_STATE_SIZE];
+    spin_state(c, now);
+    if (std::memcmp(now, c.sw_snap, SPIN_STATE_SIZE) != 0) {
+        spin_disarm(c);
+        return false;
+    }
+    if (c.sw_visits > 0 && c.sw_hash == c.sw_prev_hash) {
+        c.sw_on = false;
+        c.sw_next = c.icount;   // still waiting next slice? watch it again at once
+        ++stat_yields;
+        ++stat_loop_yields;
+        c.slice_end = c.cycles;
+        return true;
+    }
+    if (++c.sw_visits > SW_MAX_VISITS) {
+        spin_disarm(c);
+        return false;
+    }
+    c.sw_prev_hash = c.sw_hash;
+    c.sw_hash = 0;
+    c.sw_until = c.icount + SW_WINDOW;
+    return false;
+}
+
 void Machine::run_cpu(Cpu& c, uint64_t until) {
     current_cpu_ = &c;
     c.slice_end = until;
@@ -716,6 +813,7 @@ void Machine::run_cpu(Cpu& c, uint64_t until) {
         try {
             c.ip_start = c.rip;
             const uint64_t block_rip = c.rip;
+            if (X86_UNLIKELY(c.icount >= c.sw_next) && spin_watch(c, block_rip)) break;
             const Block* b = get_block(c);
             const Insn* in = b->insns;
             uint32_t n = b->n;
@@ -1134,7 +1232,9 @@ void Machine::print_statistics(std::FILE* out) const {
                  static_cast<double>(cfg_.tsc_hz) / 1e9);
     std::fprintf(out, "  simulated time      : %.6f s\n", static_cast<double>(cycles_to_ns(now_)) / 1e9);
     std::fprintf(out, "  instructions        : %" PRIu64 "\n", instr);
-    for (const auto& c : cpus_) std::fprintf(out, "    cpu%d              : %" PRIu64 "\n", c->id, c->icount);
+    for (const auto& c : cpus_)
+        std::fprintf(out, "    cpu%-2d             : %" PRIu64 " (rip 0x%" PRIx64 "%s)\n", c->id, c->icount, c->rip,
+                     c->wait_sipi ? ", waiting for SIPI" : c->halted ? ", halted" : "");
     std::fprintf(out, "  idle time skipped   : %.6f s (%" PRIu64 " jumps)\n", static_cast<double>(cycles_to_ns(stat_idle_cycles)) / 1e9,
                  stat_idle_jumps);
     if (cfg_.real_time)
@@ -1144,7 +1244,8 @@ void Machine::print_statistics(std::FILE* out) const {
                  stat_blocks_decoded, stat_block_invalidations, stat_block_flushes);
     std::fprintf(out, "  interrupts          : %" PRIu64 "\n", stat_interrupts);
     std::fprintf(out, "  exceptions          : %" PRIu64 "\n", stat_exceptions);
-    std::fprintf(out, "  spin yields         : %" PRIu64 " (%" PRIu64 " idle-loop waits)\n", stat_yields, stat_idle_loops);
+    std::fprintf(out, "  spin yields         : %" PRIu64 " (%" PRIu64 " idle-loop waits, %" PRIu64 " by the spin watch)\n",
+                 stat_yields, stat_idle_loops, stat_loop_yields);
     std::fprintf(out, "  TLB flushes         : %" PRIu64 "\n", stat_tlb_flushes);
     if (com1_) std::fprintf(out, "  serial bytes out    : %" PRIu64 "\n", com1_->bytes_out());
     if (com1_)

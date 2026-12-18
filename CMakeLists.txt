@@ -96,6 +96,7 @@ if(ARCH_AARCH64)
         src/arch/aarch64/a64_system.cpp
         src/arch/aarch64/a64_devices.cpp
         src/arch/aarch64/a64_machine.cpp
+        src/arch/aarch64/a64_netc.cpp
         src/arch/aarch64/a64_runner.cpp
     )
     target_link_libraries(rtos_sim_arch_aarch64 PUBLIC rtos_sim_core rtos_sim_net)
@@ -123,8 +124,16 @@ if(ARCH_PPC64)
         src/arch/ppc64/mmu.cpp
         src/arch/ppc64/exception.cpp
         src/arch/ppc64/timing.cpp
+        # T2080RDB board system model (GzIS t2080rdb images)
+        src/arch/ppc64/p64_decode.cpp
+        src/arch/ppc64/p64_fp.cpp
+        src/arch/ppc64/p64_system.cpp
+        src/arch/ppc64/p64_devices.cpp
+        src/arch/ppc64/p64_fman.cpp
+        src/arch/ppc64/p64_machine.cpp
+        src/arch/ppc64/p64_runner.cpp
     )
-    target_link_libraries(rtos_sim_arch_ppc64 PUBLIC rtos_sim_core)
+    target_link_libraries(rtos_sim_arch_ppc64 PUBLIC rtos_sim_core rtos_sim_net)
 endif()
 
 if(ARCH_X86_64)

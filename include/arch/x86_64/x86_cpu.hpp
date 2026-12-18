@@ -213,6 +213,9 @@ struct alignas(64) Cpu {
     uint64_t icount = 0;             // retired instructions
     uint64_t slice_end = 0;          // run loop leaves when cycles reach this
     bool stop_block = false;         // set by handlers that must end the block now
+    bool sw_on = false;              // spin watch armed: every store is hashed (Machine::spin_watch)
+    uint64_t sw_hash = 0;            // stores since the watched block was last entered
+    uint64_t sw_next = 0;            // icount at which the run loop calls spin_watch next
 
     // ---- architectural state ----
     Segment seg[6];
@@ -263,6 +266,13 @@ struct alignas(64) Cpu {
     uint32_t tsc_spin = 0;
     uint64_t spin_rip = ~0ull;       // memory polling loop being repeated
     uint32_t spin_iters = 0;
+    // spin watch, for polling loops that span several blocks or call out:
+    // the register state when the watched block was entered and the store
+    // hash of the previous iteration
+    static constexpr size_t SW_SNAP_SIZE = 896;
+    uint64_t sw_rip = 0, sw_prev_hash = 0, sw_until = 0;
+    uint32_t sw_visits = 0;
+    uint8_t sw_snap[SW_SNAP_SIZE] = {};
 
     // ---- register helpers ----
     template <int S> X86_INLINE uint64_t get(uint8_t reg) const;
@@ -271,6 +281,10 @@ struct alignas(64) Cpu {
     // ---- memory (linear addresses; segment base already added) ----
     template <int S> X86_INLINE uint64_t rd(uint64_t la);
     template <int S> X86_INLINE void wr(uint64_t la, uint64_t v);
+    X86_INLINE void note_store(uint64_t la, uint64_t v, uint64_t size) {
+        uint64_t h = (sw_hash ^ (la * 0x9E3779B97F4A7C15ull) ^ (v + (size << 56))) * 0xBF58476D1CE4E5B9ull;
+        sw_hash = h ^ (h >> 31);
+    }
     uint64_t rd_slow(uint64_t la, int size);
     void wr_slow(uint64_t la, int size, uint64_t v);
     void read_bytes(uint64_t la, void* dst, size_t n);
@@ -357,6 +371,7 @@ template <int S> X86_INLINE uint64_t Cpu::rd(uint64_t la) {
 }
 
 template <int S> X86_INLINE void Cpu::wr(uint64_t la, uint64_t v) {
+    if (X86_UNLIKELY(sw_on)) note_store(la, v, S);
     const TlbEntry& e = tlb->w[(la >> 12) & (TLB_SIZE - 1)];
     if (X86_LIKELY(e.tag == (la & ~0xFFFull) && (la & 0xFFF) <= 0x1000u - S)) {
         store_host<S>(reinterpret_cast<uint8_t*>(la + e.addend), v);

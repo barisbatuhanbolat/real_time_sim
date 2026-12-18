@@ -5,6 +5,7 @@
 #include "bsps/bsp_base.hpp"
 #include "arch/x86_64/x86_runner.hpp"
 #include "arch/aarch64/a64_runner.hpp"
+#include "arch/ppc64/p64_runner.hpp"
 
 #include <atomic>
 #include <csignal>
@@ -59,6 +60,8 @@ int run(int argc, char* argv[]) {
     if (config.arch == arch::ArchId::X86_64) return x86::run_system(config);
     // AArch64 images (GzIS qemu_arm .pack or ELF64) run on the virt board model
     if (config.arch == arch::ArchId::AARCH64 && !config.kernel_image.empty()) return a64::run_system(config);
+    // PowerPC64 images (GzIS t2080rdb .pack or ELF64) run on the T2080 model
+    if (config.arch == arch::ArchId::PPC64 && !config.kernel_image.empty()) return p64::run_system(config);
 
     fill_board_config(config);
     auto bsp = sim::BSPLoader::load_bsp(config.bsp_name, config.bsp_config);

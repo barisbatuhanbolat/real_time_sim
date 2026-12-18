@@ -295,6 +295,7 @@ uint64_t Cpu::rd_sys(uint64_t la, int size) {
 }
 
 void Cpu::wr_sys(uint64_t la, int size, uint64_t v) {
+    if (sw_on) note_store(la, v, static_cast<uint64_t>(size));
     const TlbEntry& e = tlb_kernel->w[(la >> 12) & (TLB_SIZE - 1)];
     if (e.tag == (la & ~0xFFFull) && (la & 0xFFF) + static_cast<uint64_t>(size) <= 0x1000) {
         std::memcpy(reinterpret_cast<uint8_t*>(la + e.addend), &v, static_cast<size_t>(size));
@@ -328,6 +329,13 @@ void Cpu::read_bytes(uint64_t la, void* dst, size_t n) {
 void Cpu::write_bytes(uint64_t la, const void* src, size_t n) {
     const uint8_t* in = static_cast<const uint8_t*>(src);
     const bool user = cpl == 3;
+    if (sw_on) {
+        for (size_t k = 0; k < n; k += 8) {
+            uint64_t v = 0;
+            std::memcpy(&v, in + k, std::min<size_t>(8, n - k));
+            note_store(la + k, v, n);
+        }
+    }
     // Probe every page first: a fault must not leave a partial write behind
     if (((la & 0xFFF) + n) > 0x1000) {
         for (uint64_t p = la & ~0xFFFull; p < la + n; p += 0x1000) {

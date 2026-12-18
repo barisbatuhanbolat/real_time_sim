@@ -1,0 +1,17 @@
+{
+  "arch": "ppc64",
+  "bsp": "t2080rdb",
+  "cores": 4,
+  "freq": 1800000000,
+  "memory": 2147483648,
+  "kernel": "",
+  "max_cycles": 0,
+  "max_instructions": 0,
+  "max_wall_time_ms": 0,
+  "real_time": true,
+  "verbose": 0,
+  "print_stats": true,
+  "bsp_config": {
+    "stdin": "true"
+  }
+}
